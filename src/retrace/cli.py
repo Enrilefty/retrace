@@ -70,6 +70,57 @@ def _json_arg(value: str | None, file: str | None, label: str):
         raise ValueError(f"invalid JSON in {source}: {exc}") from exc
 
 
+def _elapsed(seconds: float) -> str:
+    seconds = max(0.0, seconds)
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    minutes, seconds = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    days, hours = divmod(hours, 24)
+    if days:
+        return f"{days}d {hours}h"
+    return f"{hours}h {minutes}m" if hours else f"{minutes}m {seconds}s"
+
+
+def _runs_table(runs: list[dict], now: float) -> str:
+    """Align run summaries for a terminal; JSON stays the format for scripts."""
+    rows = [("RUN ID", "WORKFLOW", "STATUS", "CREATED", "ELAPSED")]
+    for run in runs:
+        running = run["status"] == "running"
+        expired = running and run["lease_until"] < now
+        rows.append(
+            (
+                # Caller-chosen run IDs may hold control characters or text the
+                # terminal cannot encode; JSON escaping makes both safe to print.
+                json.dumps(run["id"])[1:-1],
+                run["name"],
+                "running (lease expired)" if expired else run["status"],
+                time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(run["created_at"])),
+                _elapsed((now if running else run["updated_at"]) - run["created_at"]),
+            )
+        )
+    widths = [max(map(len, column)) for column in zip(*rows, strict=True)]
+    return "\n".join(
+        "  ".join(cell.ljust(width) for cell, width in zip(row, widths, strict=True)).rstrip()
+        for row in rows
+    )
+
+
+def _print_events(store: Store, run_id: str, cursor: int, follow: bool, interval: float) -> None:
+    """Print the journal as JSONL, optionally until the run reaches a final status."""
+    while True:
+        # Read the status before draining: a run that was already final cannot
+        # append events after the drain below finds none left.
+        final = store.run(run_id)["status"] in ("succeeded", "failed", "cancelled")
+        while page := store.events(run_id, after=cursor):
+            for event in page:
+                print(json.dumps(event), flush=follow)
+            cursor = page[-1]["id"]
+        if final or not follow:
+            return
+        time.sleep(interval)
+
+
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(description="Retrace · crash-resumable Python workflows")
     root.add_argument("--version", action="version", version=f"retrace {__version__}")
@@ -145,7 +196,7 @@ def parser() -> argparse.ArgumentParser:
     demo.add_argument(
         "--crash", action="store_true", help="hard-exit during embedding; resume afterward"
     )
-    runs = commands.add_parser("runs", help="list recent runs as JSON")
+    runs = commands.add_parser("runs", help="list recent runs as JSON or a table")
     health = commands.add_parser("health", help="workflow failure rates and completion latency")
     health.add_argument(
         "--hours", type=float, default=24, help="creation-time lookback in hours (default: 24)"
@@ -167,6 +218,9 @@ def parser() -> argparse.ArgumentParser:
     runs.add_argument("--status", action="append", help="run status; repeat to match several")
     runs.add_argument("--workflow", help="exact workflow name, across versions")
     runs.add_argument("--before", metavar="RUN_ID", help="list runs older than this run")
+    runs.add_argument(
+        "--format", choices=("json", "table"), default="json", help="output format (default: json)"
+    )
     inspect = commands.add_parser("inspect", help="show run checkpoints and attempts as JSON")
     inspect.add_argument("run_id")
     events = commands.add_parser(
@@ -174,6 +228,14 @@ def parser() -> argparse.ArgumentParser:
     )
     events.add_argument("run_id")
     events.add_argument("--after", type=int, default=0, help="exclusive event cursor")
+    events.add_argument(
+        "--follow",
+        action="store_true",
+        help="keep printing new events until the run succeeds, fails, or is cancelled",
+    )
+    events.add_argument(
+        "--poll-interval", type=float, default=0.5, help="seconds between --follow checks"
+    )
     trace = commands.add_parser("trace", help="export Chrome Trace JSON for Perfetto")
     trace.add_argument("run_id")
     report = commands.add_parser("report", help="export a diagnostic run report without payloads")
@@ -220,16 +282,16 @@ def main(argv: list[str] | None = None) -> int:
         )
         with Store(args.db, readonly=readonly) as store:
             if args.command == "runs":
+                listed = store.runs(
+                    limit=args.limit,
+                    statuses=args.status,
+                    workflow=args.workflow,
+                    before=args.before,
+                )
                 print(
-                    json.dumps(
-                        store.runs(
-                            limit=args.limit,
-                            statuses=args.status,
-                            workflow=args.workflow,
-                            before=args.before,
-                        ),
-                        indent=2,
-                    )
+                    _runs_table(listed, time.time())
+                    if args.format == "table"
+                    else json.dumps(listed, indent=2)
                 )
             elif args.command == "metrics":
                 from retrace.metrics import prometheus_metrics
@@ -312,12 +374,9 @@ def main(argv: list[str] | None = None) -> int:
                 plan = operation(before, limit=args.limit, include_failed=args.include_failed)
                 print(json.dumps({"applied": args.apply, **asdict(plan)}, indent=2))
             elif args.command == "events":
-                store.run(args.run_id)
-                cursor = args.after
-                while page := store.events(args.run_id, after=cursor):
-                    for event in page:
-                        print(json.dumps(event))
-                    cursor = page[-1]["id"]
+                if not math.isfinite(args.poll_interval) or args.poll_interval <= 0:
+                    raise ValueError("poll interval must be finite and positive")
+                _print_events(store, args.run_id, args.after, args.follow, args.poll_interval)
             elif args.command == "queue":
                 if args.configure is not None:
                     if (args.max_active is not None and args.clear_max_active) or (

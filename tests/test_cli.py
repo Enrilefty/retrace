@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from retrace import Store
-from retrace.cli import load_workflow, main
+from retrace.cli import _elapsed, load_workflow, main
 
 
 class CLITests(unittest.TestCase):
@@ -137,6 +137,64 @@ class CLITests(unittest.TestCase):
         self.assertEqual(events[-1]["kind"], "run.succeeded")
         self.assertEqual(self.invoke("events", run_id, "--after", str(events[-1]["id"]))[1], "")
 
+    def test_runs_table_is_aligned_and_safe_for_terminals(self):
+        workflow = load_workflow("examples.pipeline:workflow")
+        with Store(self.db) as store:
+            store.create(workflow, run_id="plain")
+            store.create(workflow, run_id="esc\x1b[31m\nré")
+            store.create(workflow, run_id="stale")
+            store.claim("stale", workflow, 15)
+            store.db.execute("UPDATE runs SET lease_until=1 WHERE id='stale'")
+        code, out, err = self.invoke("runs", "--format", "table")
+        self.assertEqual(code, 0, err)
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertTrue(out.isascii())
+        self.assertNotIn("\x1b", out)
+        column = lines[0].index("WORKFLOW")
+        self.assertTrue(all(line[column:].startswith(workflow.name) for line in lines[1:]))
+        self.assertIn("running (lease expired)", next(x for x in lines if x.startswith("stale")))
+        self.assertIn("pending", next(x for x in lines if x.startswith("plain")))
+        empty = self.invoke("runs", "--format", "table", "--status", "failed")[1]
+        self.assertEqual(len(empty.splitlines()), 1)
+
+    def test_elapsed_time_is_readable_at_every_scale(self):
+        for seconds, expected in (
+            (-1, "0.0s"),
+            (1.25, "1.2s"),
+            (75, "1m 15s"),
+            (7260, "2h 1m"),
+            (180000, "2d 2h"),
+        ):
+            self.assertEqual(_elapsed(seconds), expected)
+
+    def test_events_follow_streams_until_the_run_is_final(self):
+        workflow = load_workflow("examples.pipeline:workflow")
+        with Store(self.db) as store:
+            run_id = store.create(workflow, {"values": [2, 4]})
+        naps = []
+
+        def finish_on_second_poll(seconds):
+            naps.append(seconds)
+            if len(naps) == 2:
+                with Store(self.db) as store:
+                    store.cancel(run_id)
+
+        with patch("retrace.cli.time.sleep", finish_on_second_poll):
+            code, out, err = self.invoke("events", run_id, "--follow", "--poll-interval", "0.01")
+        self.assertEqual(code, 0, err)
+        events = [json.loads(line) for line in out.splitlines()]
+        self.assertEqual(naps, [0.01, 0.01])
+        self.assertEqual(events[0]["kind"], "run.created")
+        self.assertEqual(events[-1]["kind"], "run.cancelled")
+        ids = [event["id"] for event in events]
+        self.assertEqual(ids, sorted(set(ids)))
+        # A finished run returns immediately, and a bad interval fails up front.
+        with patch("retrace.cli.time.sleep", side_effect=AssertionError("must not wait")):
+            self.assertEqual(self.invoke("events", run_id, "--follow")[1], out)
+        for interval in ("0", "-1", "nan"):
+            self.assertEqual(self.invoke("events", run_id, "--poll-interval", interval)[0], 2)
+
     def test_serve_rejects_invalid_port_without_traceback(self):
         self.assertEqual(self.invoke("serve", "--port", "99999")[0], 2)
         self.assertEqual(self.invoke("serve", "--port", "-1")[0], 2)
@@ -152,8 +210,12 @@ class CLITests(unittest.TestCase):
         # Inline and file forms are mutually exclusive, missing files fail cleanly.
         self.assertEqual(
             self.invoke(
-                "run", "examples.pipeline:workflow",
-                "--input", "{}", "--input-file", str(input_path),
+                "run",
+                "examples.pipeline:workflow",
+                "--input",
+                "{}",
+                "--input-file",
+                str(input_path),
             )[0],
             2,
         )
@@ -170,9 +232,7 @@ class CLITests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("invalid JSON", err)
         with patch("sys.stdin", io.StringIO('{"values": [10]}')):
-            code, out, err = self.invoke(
-                "run", "examples.pipeline:workflow", "--input-file", "-"
-            )
+            code, out, err = self.invoke("run", "examples.pipeline:workflow", "--input-file", "-")
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["outputs"]["total"], 10)
 
@@ -249,9 +309,7 @@ class CLITests(unittest.TestCase):
             self.invoke("worker", "examples.pipeline:workflow", "--max-runs", "0")[0], 2
         )
         # A drained failure makes the command fail, like run/resume.
-        self.assertEqual(
-            self.invoke("submit", "examples.pipeline:workflow", "--input", "{}")[0], 0
-        )
+        self.assertEqual(self.invoke("submit", "examples.pipeline:workflow", "--input", "{}")[0], 0)
         code, out, _ = self.invoke("worker", "examples.pipeline:workflow", "--once")
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(out)[0]["status"], "failed")
@@ -329,9 +387,7 @@ class CLITests(unittest.TestCase):
             return 1
 
         module = types.ModuleType("fake_jobs")
-        module.holder = types.SimpleNamespace(
-            nightly=Workflow("nightly", (Task("step", step),))
-        )
+        module.holder = types.SimpleNamespace(nightly=Workflow("nightly", (Task("step", step),)))
         with patch.dict(sys.modules, {"fake_jobs": module}):
             self.assertEqual(load_workflow("fake_jobs:holder.nightly").name, "nightly")
             with self.assertRaises(AttributeError):
