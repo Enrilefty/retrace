@@ -114,7 +114,16 @@ class Store:
     """One connection per thread. Keep the database on a local filesystem."""
 
     def __init__(self, path: str | Path = "retrace.db", *, readonly: bool = False):
+        if not isinstance(path, (str, Path)) or not str(path) or "\x00" in str(path):
+            raise ValueError("database path must be a nonempty string or Path")
+        if type(readonly) is not bool:
+            raise ValueError("readonly must be a boolean")
         self.path = str(path)
+        if readonly and self.path == ":memory:":
+            raise ValueError("a read-only store cannot use :memory:; open a database file")
+        if Path(self.path).is_dir():
+            raise ValueError(f"database path is a directory: {self.path}")
+        self._savepoint = 0
         deadline = time.monotonic() + 15
         while True:
             try:
@@ -129,6 +138,8 @@ class Store:
 
     def _open(self, readonly: bool) -> None:
         if readonly:
+            if not Path(self.path).is_file():
+                raise FileNotFoundError(f"database not found: {self.path}")
             uri = Path(self.path).resolve().as_uri() + "?mode=ro"
             self.db = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5)
         else:
@@ -261,6 +272,24 @@ class Store:
 
     @contextmanager
     def transaction(self, *, immediate: bool = True) -> Iterator[None]:
+        """Run statements atomically; nesting uses savepoints.
+
+        Store methods open their own transactions, so composing them inside a
+        caller's transaction must not fail or roll back the caller's work.
+        A failed inner block rolls back only to its savepoint.
+        """
+        if self.db.in_transaction:
+            self._savepoint += 1
+            name = f"retrace_sp_{self._savepoint}"
+            self.db.execute(f"SAVEPOINT {name}")
+            try:
+                yield
+            except BaseException:
+                self.db.execute(f"ROLLBACK TO SAVEPOINT {name}")
+                self.db.execute(f"RELEASE SAVEPOINT {name}")
+                raise
+            self.db.execute(f"RELEASE SAVEPOINT {name}")
+            return
         self.db.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
         try:
             yield
@@ -356,9 +385,11 @@ class Store:
         ``ready_at`` is a Unix timestamp for worker dispatch only. Direct resume
         may claim the run before then. The first submission fixes the schedule.
         """
+        if not isinstance(workflow, Workflow):
+            raise TypeError("workflow must be a Workflow")
         caller_run_id = run_id
         run_id = uuid.uuid4().hex if run_id is None else run_id
-        if not run_id or len(run_id) > 128:
+        if not isinstance(run_id, str) or not run_id or len(run_id) > 128:
             raise ValueError("run_id must contain 1–128 characters")
         if key is not None and (not isinstance(key, str) or not key or len(key) > 128):
             raise ValueError("key must contain 1–128 characters")
@@ -372,7 +403,10 @@ class Store:
             or ready_at < 0
         ):
             raise ValueError("ready_at must be a finite nonnegative timestamp")
-        key_hash = hashlib.sha256(key.encode("utf-8")).hexdigest() if key is not None else None
+        try:
+            key_hash = hashlib.sha256(key.encode("utf-8")).hexdigest() if key is not None else None
+        except UnicodeEncodeError as exc:
+            raise ValueError("key must not contain lone surrogates") from exc
         with self.transaction():
             if key_hash is not None:
                 existing = self.db.execute(
@@ -385,6 +419,8 @@ class Store:
                     if caller_run_id is not None and existing["id"] != caller_run_id:
                         raise ValueError("submission key already belongs to another run ID")
                     return existing["id"]
+            if self.db.execute("SELECT 1 FROM runs WHERE id=?", (run_id,)).fetchone():
+                raise ValueError(f"run_id already exists: {run_id}")
             policy = self.db.execute(
                 "SELECT max_queued FROM queue_policies WHERE fingerprint=?",
                 (workflow.fingerprint,),
@@ -430,12 +466,19 @@ class Store:
             result[key] = json.loads(result[key])
         return result
 
+    def _require_run(self, run_id: str) -> None:
+        if not self.db.execute("SELECT 1 FROM runs WHERE id=?", (run_id,)).fetchone():
+            raise KeyError(f"unknown run: {run_id}")
+
     def tasks(self, run_id: str) -> dict[str, dict[str, Any]]:
         result = {}
         for row in self.db.execute("SELECT * FROM tasks WHERE run_id=? ORDER BY name", (run_id,)):
             task = dict(row)
             task["output"] = json.loads(task["output"]) if task["output"] is not None else None
             result[task["name"]] = task
+        if not result:
+            # Every run has at least one task, so empty means unknown run.
+            self._require_run(run_id)
         return result
 
     def signal_payload(self, run_id: str, name: str) -> tuple[bool, Any]:
@@ -514,7 +557,10 @@ class Store:
         parameters: list[Any] = []
         if statuses is not None:
             valid = {"pending", "running", "paused", "waiting", "succeeded", "failed", "cancelled"}
-            if isinstance(statuses, str) or not statuses or any(s not in valid for s in statuses):
+            # Materialize first: a generator would be exhausted by validation
+            # and silently match no runs in the IN clause below.
+            statuses = () if isinstance(statuses, str) else tuple(statuses)
+            if not statuses or any(not isinstance(s, str) or s not in valid for s in statuses):
                 raise ValueError("statuses must be a nonempty sequence of valid run statuses")
             clauses.append(f"status IN ({','.join('?' for _ in statuses)})")
             parameters.extend(statuses)
@@ -542,6 +588,11 @@ class Store:
         ]
 
     def events(self, run_id: str, after: int = 0, limit: int = 500) -> list[dict[str, Any]]:
+        if type(after) is not int or after < 0:
+            raise ValueError("event cursor must be a nonnegative integer")
+        if type(limit) is not int:
+            raise ValueError("event limit must be an integer")
+        self._require_run(run_id)
         rows = self.db.execute(
             "SELECT * FROM events WHERE run_id=? AND id>? ORDER BY id LIMIT ?",
             (run_id, after, min(max(limit, 1), 1000)),
@@ -549,6 +600,7 @@ class Store:
         return [{**dict(row), "payload": json.loads(row["payload"])} for row in rows]
 
     def history(self, run_id: str) -> list[dict[str, Any]]:
+        self._require_run(run_id)
         return [
             dict(row)
             for row in self.db.execute(
@@ -565,10 +617,12 @@ class Store:
             raise DefinitionMismatch("workflow changed; retry requires the original definition")
         if run["owner"] and run["lease_until"] > time.time():
             raise RunBusy(f"run {run_id} has a live worker")
-        if run["status"] != "failed":
-            raise ValueError("only failed runs can be retried; use resume for interrupted runs")
         states = self.tasks(run_id)
         failed = {name for name, state in states.items() if state["status"] == "failed"}
+        # A run parked on a signal can still hold a failed independent branch;
+        # retrying it must not wait for an unrelated decision to arrive.
+        if run["status"] != "failed" and not (run["status"] == "waiting" and failed):
+            raise ValueError("only failed runs can be retried; use resume for interrupted runs")
         selected = tuple(sorted(failed)) if task_names is None else tuple(task_names)
         if isinstance(task_names, str) or not selected or len(set(selected)) != len(selected):
             raise ValueError("select one or more unique failed task names")
@@ -669,7 +723,20 @@ class Store:
             self._event(run_id, "run.cancelled", interrupted=len(running), cancelled=changed)
             return True
 
+    @staticmethod
+    def _validate_ttl(ttl: float) -> None:
+        if (
+            isinstance(ttl, bool)
+            or not isinstance(ttl, (int, float))
+            or not math.isfinite(ttl)
+            or ttl <= 0
+        ):
+            raise ValueError("lease ttl must be finite and positive")
+
     def claim(self, run_id: str, workflow: Workflow, ttl: float) -> Lease | None:
+        self._validate_ttl(ttl)
+        if not isinstance(workflow, Workflow):
+            raise TypeError("workflow must be a Workflow")
         with self.transaction():
             return self._claim_locked(run_id, workflow, ttl)
 
@@ -709,18 +776,20 @@ class Store:
                 UNION SELECT fingerprint,name,NULL,NULL FROM runs
                 WHERE fingerprint NOT IN (SELECT fingerprint FROM queue_policies)"""
             ).fetchall()
+        # Schema v1 predates delayed dispatch; its pending runs are all ready.
+        ready_at = "ready_at" if self.schema_version >= 2 else "0"
         result = []
         for row in rows:
             counts = self.db.execute(
-                """SELECT
-                SUM(CASE WHEN status='pending' AND ready_at<=? THEN 1 ELSE 0 END) AS ready,
-                SUM(CASE WHEN status='pending' AND ready_at>? THEN 1 ELSE 0 END) AS delayed,
+                f"""SELECT
+                SUM(CASE WHEN status='pending' AND {ready_at}<=? THEN 1 ELSE 0 END) AS ready,
+                SUM(CASE WHEN status='pending' AND {ready_at}>? THEN 1 ELSE 0 END) AS delayed,
                 SUM(CASE WHEN status='paused' THEN 1 ELSE 0 END) AS paused,
                 SUM(CASE WHEN status='waiting' THEN 1 ELSE 0 END) AS waiting,
                 SUM(CASE WHEN status='running' AND owner IS NOT NULL
                     AND lease_until>? THEN 1 ELSE 0 END) AS active,
                 SUM(CASE WHEN status='running' AND lease_until<=? THEN 1 ELSE 0 END) AS recoverable,
-                MIN(CASE WHEN status='pending' AND ready_at<=? THEN MAX(created_at,ready_at)
+                MIN(CASE WHEN status='pending' AND {ready_at}<=? THEN MAX(created_at,{ready_at})
                     WHEN status='paused' THEN updated_at
                     WHEN status='running' AND lease_until<=? THEN lease_until END) AS oldest
                 FROM runs WHERE fingerprint=?""",
@@ -753,11 +822,19 @@ class Store:
         A global SQLite sequence gives equal-share round-robin scheduling across
         competing local worker processes, while preserving FIFO within a definition.
         """
-        if not workflows:
+        self._validate_ttl(ttl)
+        if isinstance(workflows, (str, Workflow)) or not hasattr(workflows, "__iter__"):
+            raise ValueError("at least one workflow is required")
+        workflows = tuple(workflows)
+        if not workflows or any(not isinstance(item, Workflow) for item in workflows):
             raise ValueError("at least one workflow is required")
         if len({workflow.fingerprint for workflow in workflows}) != len(workflows):
             raise ValueError("workflow definitions must be unique")
+        if isinstance(exclude, str) or not hasattr(exclude, "__iter__"):
+            raise ValueError("exclude must be a sequence of run IDs")
         excluded = tuple(exclude)
+        if any(not isinstance(item, str) for item in excluded):
+            raise ValueError("exclude must be a sequence of run IDs")
         with self.transaction():
             now = time.time()
             candidates: list[tuple[int, str, Workflow, str]] = []
@@ -787,8 +864,10 @@ class Store:
                 if excluded:
                     query += f" AND id NOT IN ({','.join('?' for _ in excluded)})"
                     parameters.extend(excluded)
+                # Run IDs are random, so they cannot break ties between runs
+                # created within one clock tick; insertion order can.
                 row = self.db.execute(
-                    query + " ORDER BY created_at,id LIMIT 1", parameters
+                    query + " ORDER BY created_at,rowid LIMIT 1", parameters
                 ).fetchone()
                 if row is not None:
                     candidates.append(
@@ -858,6 +937,7 @@ class Store:
             raise LeaseLost(f"lease lost for run {lease.run_id}")
 
     def heartbeat(self, lease: Lease, ttl: float) -> None:
+        self._validate_ttl(ttl)
         with self.transaction():
             self._fence(lease)
             self.db.execute(
@@ -913,6 +993,18 @@ class Store:
         error: str | None = None,
         retry_at: float | None = None,
     ) -> None:
+        if error is not None and not isinstance(error, str):
+            raise ValueError("error must be a string or None")
+        if error is not None and output is not None:
+            raise ValueError("a finished task has either an output or an error, not both")
+        if retry_at is not None and (
+            error is None
+            or isinstance(retry_at, bool)
+            or not isinstance(retry_at, (int, float))
+            or not math.isfinite(retry_at)
+            or retry_at < 0
+        ):
+            raise ValueError("retry_at must be a finite nonnegative timestamp for a failed task")
         data = encode(output) if error is None else None
         with self.transaction():
             self._fence(lease)

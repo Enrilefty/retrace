@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import io
+import sqlite3
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 from retrace import QueueFull, Store, Task, Worker, Workflow
 from retrace.cli import main
@@ -24,6 +26,16 @@ class QueueTests(unittest.TestCase):
     def tearDown(self):
         self.directory.cleanup()
 
+    def test_fifo_holds_for_runs_created_in_the_same_clock_tick(self):
+        with Store(self.path) as store:
+            # Descending IDs: ordering ties by ID would dispatch these backwards.
+            submitted = [f"run-{number}" for number in range(9, 0, -1)]
+            with patch("retrace.store.time.time", return_value=1_700_000_000.0):
+                for run_id in submitted:
+                    store.create(self.a, run_id=run_id)
+            claimed = [store.claim_next_any((self.a,), 120)[1].run_id for _ in submitted]
+            self.assertEqual(claimed, submitted)
+
     def test_round_robin_is_durable_across_store_connections(self):
         with Store(self.path) as first, Store(self.path) as second:
             for number in range(3):
@@ -36,6 +48,35 @@ class QueueTests(unittest.TestCase):
                 names.append(workflow.name)
                 self.assertEqual(store.run(lease.run_id)["status"], "running")
             self.assertEqual(names, ["alpha", "beta", "alpha", "beta", "alpha"])
+
+    def test_queue_stats_reads_schema_v1_database(self):
+        # A v1 file has no ready_at column or queue_policies table; the
+        # read-only queue view must still report its pending runs as ready.
+        legacy = Path(self.directory.name, "legacy.db")
+        db = sqlite3.connect(legacy)
+        db.executescript(
+            """
+            CREATE TABLE runs (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, version TEXT NOT NULL,
+                fingerprint TEXT NOT NULL, manifest TEXT NOT NULL, input TEXT NOT NULL,
+                status TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+                owner TEXT, epoch INTEGER NOT NULL DEFAULT 0,
+                lease_until REAL NOT NULL DEFAULT 0
+            );
+            INSERT INTO runs VALUES
+                ('r1','alpha','1','fp','{}','null','pending',100,100,NULL,0,0),
+                ('r2','alpha','1','fp','{}','null','succeeded',90,95,NULL,0,0);
+            PRAGMA user_version=1;
+            """
+        )
+        db.commit()
+        db.close()
+        with Store(legacy, readonly=True) as store:
+            stats = store.queue_stats()
+        self.assertEqual(len(stats), 1)
+        self.assertEqual(stats[0]["ready"], 1)
+        self.assertEqual(stats[0]["delayed"], 0)
+        self.assertIsNone(stats[0]["max_active"])
 
     def test_active_limit_and_backpressure_are_shared_between_processes(self):
         with Store(self.path) as first, Store(self.path) as second:
@@ -106,6 +147,75 @@ class QueueTests(unittest.TestCase):
             snapshot = store.queue_stats()[0]
         self.assertEqual((snapshot["max_active"], snapshot["max_queued"]), (1, 3))
 
+    def test_cli_can_clear_queue_limits(self):
+        spec = "examples.pipeline:workflow"
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(
+                main(
+                    [
+                        "--db",
+                        str(self.path),
+                        "queue",
+                        "--configure",
+                        spec,
+                        "--max-active",
+                        "2",
+                        "--max-queued",
+                        "3",
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(
+                main(
+                    [
+                        "--db",
+                        str(self.path),
+                        "queue",
+                        "--configure",
+                        spec,
+                        "--clear-max-active",
+                    ]
+                ),
+                0,
+            )
+            with Store(self.path, readonly=True) as store:
+                snapshot = store.queue_stats()[0]
+            self.assertEqual((snapshot["max_active"], snapshot["max_queued"]), (None, 3))
+            # Setting and clearing the same limit is ambiguous.
+            self.assertEqual(
+                main(
+                    [
+                        "--db",
+                        str(self.path),
+                        "queue",
+                        "--configure",
+                        spec,
+                        "--max-queued",
+                        "5",
+                        "--clear-max-queued",
+                    ]
+                ),
+                2,
+            )
+            self.assertEqual(main(["--db", str(self.path), "queue", "--clear-max-queued"]), 2)
+            self.assertEqual(
+                main(
+                    [
+                        "--db",
+                        str(self.path),
+                        "queue",
+                        "--configure",
+                        spec,
+                        "--clear-max-queued",
+                    ]
+                ),
+                0,
+            )
+        with Store(self.path, readonly=True) as store:
+            snapshot = store.queue_stats()[0]
+        self.assertEqual((snapshot["max_active"], snapshot["max_queued"]), (None, None))
+
     def test_cli_rejects_incomplete_policy_command(self):
         with Store(self.path):
             pass
@@ -128,6 +238,35 @@ class MultiWorkflowWorkerTests(unittest.IsolatedAsyncioTestCase):
             results = await Worker(store, (a, b), max_runs=2).serve(once=True)
             self.assertEqual({result.run_id for result in results}, ids)
             self.assertTrue(all(result.status == "succeeded" for result in results))
+
+    def test_claim_and_finish_arguments_are_validated(self):
+        a = Workflow("alpha", (Task("identity", identity),))
+        with Store(":memory:") as store:
+            run_id = store.create(a)
+            for ttl in (0, -1, True, "5", float("nan"), float("inf")):
+                with self.assertRaises(ValueError):
+                    store.claim(run_id, a, ttl)
+                with self.assertRaises(ValueError):
+                    store.claim_next_any((a,), ttl)
+            self.assertEqual(store.run(run_id)["status"], "pending")
+            with self.assertRaises(ValueError):
+                store.claim_next_any((a,), 5, exclude=run_id)
+            claimed = store.claim_next_any((item for item in [a]), 60)
+            self.assertIsNotNone(claimed)
+            _, lease = claimed
+            with self.assertRaises(ValueError):
+                store.heartbeat(lease, float("nan"))
+            store.start_task(lease, "identity")
+            for kwargs in (
+                {"error": "x", "retry_at": float("nan")},
+                {"error": "x", "retry_at": -1},
+                {"error": 42},
+                {"error": "x", "output": 1},
+                {"output": 1, "retry_at": 123},
+            ):
+                with self.assertRaises(ValueError):
+                    store.finish_task(lease, "identity", **kwargs)
+            store.finish_task(lease, "identity", output=1)
 
     async def test_invalid_workflow_sets(self):
         a = Workflow("alpha", (Task("identity", identity),))
