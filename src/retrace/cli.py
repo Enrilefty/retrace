@@ -8,6 +8,7 @@ import importlib
 import json
 import math
 import os
+import shlex
 import signal
 import sqlite3
 import sys
@@ -60,15 +61,20 @@ def _json_arg(value: str | None, file: str | None, label: str):
     if value is not None and file is not None:
         raise ValueError(f"use only one of --{label} and --{label}-file")
     if file is not None:
-        text = sys.stdin.read() if file == "-" else Path(file).read_text(encoding="utf-8")
+        # Read bytes so JSON's own rules pick UTF-8, UTF-16, or a byte order mark.
+        # Text mode would decode with the Windows code page and corrupt the data.
+        stdin = getattr(sys.stdin, "buffer", sys.stdin)
+        text = stdin.read() if file == "-" else Path(file).read_bytes()
         source = "stdin" if file == "-" else file
     else:
         text = value if value is not None else "null"
         source = f"--{label}"
     try:
         return json.loads(text)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise ValueError(f"invalid JSON in {source}: {exc}") from exc
+    except RecursionError:
+        raise ValueError(f"invalid JSON in {source}: nested too deeply") from None
 
 
 def _elapsed(seconds: float) -> str:
@@ -544,11 +550,13 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
                 async def serve_worker():
+                    loop = asyncio.get_running_loop()
                     stop = asyncio.Event()
                     previous = signal.getsignal(signal.SIGTERM)
 
                     def request_stop(_signum, _frame):
-                        stop.set()
+                        # Wake the event loop now, not at its next poll.
+                        loop.call_soon_threadsafe(stop.set)
 
                     try:
                         signal.signal(signal.SIGTERM, request_stop)
@@ -593,7 +601,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Run: {run_id}", file=sys.stderr, flush=True)
                 if args.command == "demo" and args.crash:
                     print(
-                        f"After the lease expires, resume with:\n  retrace --db {args.db!r} "
+                        "After the lease expires, resume with:\n"
+                        f"  retrace --db {shlex.quote(args.db)} "
                         f"resume retrace.demo:workflow {run_id}",
                         file=sys.stderr,
                         flush=True,
@@ -638,6 +647,8 @@ def main(argv: list[str] | None = None) -> int:
         LeaseLost,
         QueueFull,
     ) as exc:
-        print(f"retrace: {exc}", file=sys.stderr)
+        # str(KeyError) would wrap the message in quotes.
+        message = exc.args[0] if isinstance(exc, KeyError) and exc.args else exc
+        print(f"retrace: {message}", file=sys.stderr)
         return 2
     return 0

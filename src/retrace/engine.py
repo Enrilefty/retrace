@@ -23,6 +23,18 @@ class RunResult:
     errors: dict[str, str]
 
 
+def _describe(error: BaseException) -> str:
+    """Summarize any exception as bounded text that SQLite and JSON can store."""
+    try:
+        message = str(error)
+    except Exception:
+        message = "<message unavailable>"
+    name = type(error).__name__
+    text = f"{name}: {message}" if message else name
+    # File names can carry lone surrogates, which UTF-8 storage rejects.
+    return text[:4000].encode("utf-8", "backslashreplace").decode()[:4000]
+
+
 class Engine:
     def __init__(self, store: Store, *, concurrency: int = 4, lease_ttl: float = 15.0):
         if not isinstance(store, Store):
@@ -136,15 +148,18 @@ class Engine:
             output = await asyncio.wait_for(task.fn(context), timeout=task.timeout)
             # Normalize values through JSON before checkpointing; resumed and fresh values agree.
             output = json.loads(encode(output))
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
+            current = asyncio.current_task()
+            if isinstance(exc, asyncio.CancelledError) and current and current.cancelling():
+                raise  # The scheduler is stopping; this attempt was interrupted.
+            # Otherwise the task awaited something that was cancelled on its own.
             failures = state["failures"] + 1
             retry_at = (
                 time.time() + task.retry.delay(failures)
                 if task.retry.can_retry(exc, failures)
                 else None
             )
-            error = f"{type(exc).__name__}: {exc}"[:4000]
-            self.store.finish_task(lease, task.name, error=error, retry_at=retry_at)
+            self.store.finish_task(lease, task.name, error=_describe(exc), retry_at=retry_at)
         else:
             self.store.finish_task(lease, task.name, output=output)
 

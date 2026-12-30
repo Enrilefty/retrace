@@ -50,8 +50,11 @@ def _validate_json(value: Any, seen: set[int] | None = None) -> None:
 
 def encode(value: Any) -> str:
     """Validate the persistence boundary; never pickle user-controlled data."""
-    _validate_json(value)
-    data = json.dumps(value, allow_nan=False, separators=(",", ":"), sort_keys=True)
+    try:
+        _validate_json(value)
+        data = json.dumps(value, allow_nan=False, separators=(",", ":"), sort_keys=True)
+    except RecursionError:
+        raise ValueError("JSON payload is nested too deeply") from None
     if len(data.encode()) > MAX_JSON_BYTES:
         raise ValueError("JSON payload exceeds 1 MiB; store large artifacts externally")
     return data
@@ -97,7 +100,7 @@ class RetryPolicy:
         ceiling = min(self.max_delay, self.initial_delay * 2.0 ** min(max(0, failures - 1), 60))
         return ceiling * random.random() if self.jitter else ceiling
 
-    def can_retry(self, error: Exception, failures: int) -> bool:
+    def can_retry(self, error: BaseException, failures: int) -> bool:
         """Classify a failed attempt without drawing or scheduling a delay."""
         return failures < self.max_attempts and not isinstance(error, self.non_retryable)
 

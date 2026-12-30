@@ -85,6 +85,48 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(store.run(slow)["status"], "succeeded")
             self.assertEqual(store.run(queued)["status"], "pending")
 
+    async def test_losing_one_lease_keeps_serving_other_runs(self):
+        with Store(":memory:") as store:
+
+            async def work(ctx):
+                if ctx.input == "stolen" and ctx.attempt == 1:
+                    store.db.execute(
+                        "UPDATE runs SET owner='other',epoch=epoch+1 WHERE id=?", (ctx.run_id,)
+                    )
+                await asyncio.sleep(0.05)
+                return ctx.input
+
+            workflow = Workflow("stolen", (Task("work", work),))
+            stolen = store.create(workflow, "stolen")
+            others = [store.create(workflow, number) for number in range(3)]
+            worker = Worker(store, workflow, max_runs=2, poll_interval=0.01, lease_ttl=0.3)
+            with self.assertLogs("retrace", "WARNING"), self.assertRaises(LeaseLost):
+                await asyncio.wait_for(worker.serve(once=True), 5)
+            self.assertEqual({store.run(run_id)["status"] for run_id in others}, {"succeeded"})
+            self.assertEqual(store.run(stolen)["owner"], "other")
+
+    async def test_polling_worker_reclaims_a_lost_run_after_expiry(self):
+        with Store(":memory:") as store:
+
+            async def work(ctx):
+                if ctx.attempt == 1:
+                    store.db.execute("UPDATE runs SET lease_until=0 WHERE id=?", (ctx.run_id,))
+                return ctx.attempt
+
+            workflow = Workflow("expired", (Task("work", work),))
+            run_id = store.create(workflow)
+            stop = asyncio.Event()
+            results = []
+
+            def finished(result):
+                results.append(result)
+                stop.set()
+
+            worker = Worker(store, workflow, poll_interval=0.01)
+            with self.assertLogs("retrace", "WARNING"):
+                await asyncio.wait_for(worker.serve(on_result=finished, stop_event=stop), 5)
+            self.assertEqual([(r.run_id, r.outputs) for r in results], [(run_id, {"work": 2})])
+
     async def test_invalid_worker_settings(self):
         workflow = Workflow("settings", (Task("identity", identity),))
         with Store(":memory:") as store:
@@ -210,6 +252,27 @@ class WorkerProcessTests(unittest.TestCase):
                 with Store(db) as store:
                     self.assertEqual(store.run(first)["status"], "succeeded")
                     self.assertEqual(store.run(second)["status"], "pending")
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                child.communicate(timeout=5)
+
+    @unittest.skipIf(sys.platform == "win32", "Windows terminate does not deliver SIGTERM")
+    def test_sigterm_wakes_an_idle_worker_before_its_next_poll(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = str(Path(directory, "queue.db"))
+            command = [sys.executable, "-m", "retrace", "--db", db, "worker"]
+            command += ["tests.fixtures.drainable:workflow", "--poll-interval", "60"]
+            with Store(db) as store:
+                from tests.fixtures.drainable import workflow
+
+                store.create(workflow, {"marker": str(Path(directory, "started")), "delay": 0})
+            child = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
+            try:
+                self.assertIn("succeeded", child.stdout.readline())
+                time.sleep(0.3)  # Let the worker go back to its long idle wait.
+                child.send_signal(signal.SIGTERM)
+                self.assertEqual(child.wait(timeout=10), 0)
             finally:
                 if child.poll() is None:
                     child.kill()

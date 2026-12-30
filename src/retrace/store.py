@@ -23,6 +23,8 @@ from typing import Any
 
 from retrace.workflow import _NAME, Workflow, encode
 
+_MAX_INTEGER = 2**63 - 1  # The largest value a SQLite INTEGER holds.
+
 
 class RunBusy(RuntimeError):
     """A live worker already owns this run."""
@@ -135,6 +137,11 @@ class Store:
                 if "locked" not in str(exc).lower() or time.monotonic() >= deadline:
                     raise
                 time.sleep(0.05)
+            except BaseException:
+                # Do not leave the file open, which would lock it on Windows.
+                if hasattr(self, "db"):
+                    self.db.close()
+                raise
 
     def _open(self, readonly: bool) -> None:
         if readonly:
@@ -571,18 +578,18 @@ class Store:
             parameters.append(workflow)
         if before is not None:
             cursor = self.db.execute(
-                "SELECT created_at,id FROM runs WHERE id=?", (before,)
+                "SELECT created_at,rowid FROM runs WHERE id=?", (before,)
             ).fetchone()
             if cursor is None:
-                raise KeyError(before)
-            clauses.append("(created_at,id)<(?,?)")
-            parameters.extend((cursor["created_at"], cursor["id"]))
+                raise KeyError(f"unknown run: {before}")
+            clauses.append("(created_at,rowid)<(?,?)")
+            parameters.extend((cursor["created_at"], cursor["rowid"]))
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         return [
             dict(row)
             for row in self.db.execute(
                 "SELECT id,name,version,status,created_at,updated_at,lease_until,epoch "
-                f"FROM runs{where} ORDER BY created_at DESC,id DESC LIMIT ?",
+                f"FROM runs{where} ORDER BY created_at DESC,rowid DESC LIMIT ?",
                 (*parameters, min(max(limit, 1), 1000)),
             )
         ]
@@ -595,7 +602,7 @@ class Store:
         self._require_run(run_id)
         rows = self.db.execute(
             "SELECT * FROM events WHERE run_id=? AND id>? ORDER BY id LIMIT ?",
-            (run_id, after, min(max(limit, 1), 1000)),
+            (run_id, min(after, _MAX_INTEGER), min(max(limit, 1), 1000)),
         )
         return [{**dict(row), "payload": json.loads(row["payload"])} for row in rows]
 
@@ -752,8 +759,8 @@ class Store:
     ) -> None:
         """Persist admission and active-lease limits for an exact definition."""
         for label, value in (("max_active", max_active), ("max_queued", max_queued)):
-            if value is not None and (type(value) is not int or value < 1):
-                raise ValueError(f"{label} must be a positive integer or None")
+            if value is not None and (type(value) is not int or not 1 <= value <= _MAX_INTEGER):
+                raise ValueError(f"{label} must be a positive 64-bit integer or None")
         with self.transaction():
             self.db.execute(
                 """INSERT INTO queue_policies(fingerprint,name,max_active,max_queued)

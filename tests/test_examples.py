@@ -40,6 +40,13 @@ class ExampleTests(unittest.TestCase):
             self.assertEqual(tasks["validate"]["status"], "blocked")
             self.assertEqual(tasks["summarize"]["status"], "blocked")
 
+    def test_csv_accepts_the_byte_order_mark_excel_writes(self):
+        with tempfile.TemporaryDirectory() as directory, Store(":memory:") as store:
+            path = Path(directory, "orders.csv")
+            path.write_text("order_id,amount_cents\na,1250\n", encoding="utf-8-sig")
+            result = asyncio.run(Engine(store).run(workflow, {"path": str(path)}))
+            self.assertEqual(result.outputs["summarize"], {"orders": 1, "total_cents": 1250})
+
     def test_csv_duplicate_ids_fail_validation(self):
         with tempfile.TemporaryDirectory() as directory, Store(":memory:") as store:
             path = Path(directory, "orders.csv")

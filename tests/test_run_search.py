@@ -45,15 +45,15 @@ class RunSearchTests(unittest.TestCase):
 
     def test_cursor_pages_handle_ties_and_new_submissions(self):
         with patch("retrace.store.time.time", return_value=100):
-            original = {self.store.create(self.workflow, {}) for _ in range(7)}
+            original = [self.store.create(self.workflow, {}) for _ in range(7)]
         page = self.store.runs(limit=2)
-        self.assertEqual([r["id"] for r in page], sorted(original, reverse=True)[:2])
+        self.assertEqual([r["id"] for r in page], original[::-1][:2])
         self.store.create(self.workflow, {})
         seen = [r["id"] for r in page]
         while page:
             page = self.store.runs(limit=2, before=page[-1]["id"])
             seen.extend(r["id"] for r in page)
-        self.assertEqual(seen, sorted(original, reverse=True))
+        self.assertEqual(seen, original[::-1])
         self.assertEqual(len(seen), len(set(seen)))
 
     def test_cursor_combines_with_filters_and_survives_status_change(self):

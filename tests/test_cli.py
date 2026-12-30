@@ -298,6 +298,40 @@ class CLITests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["outputs"]["total"], 10)
 
+    def test_json_input_bytes_survive_any_locale_and_common_encodings(self):
+        expected = {"text": "é日"}
+        text = json.dumps(expected, ensure_ascii=False)
+        submit = ("submit", "examples.pipeline:workflow", "--input-file")
+        path = Path(self.db).with_name("input.json")
+        for encoding in ("utf-8", "utf-8-sig", "utf-16"):
+            with self.subTest(encoding=encoding):
+                stdin = io.TextIOWrapper(io.BytesIO(text.encode(encoding)), encoding="cp1252")
+                with patch("sys.stdin", stdin):
+                    code, out, err = self.invoke(*submit, "-")
+                self.assertEqual(code, 0, err)
+                path.write_bytes(text.encode(encoding))
+                from_file = self.invoke(*submit, str(path))
+                self.assertEqual(from_file[0], 0, from_file[2])
+                with Store(self.db) as store:
+                    for output in (out, from_file[1]):
+                        self.assertEqual(store.run(json.loads(output)["run_id"])["input"], expected)
+
+    def test_bad_input_and_unknown_ids_report_one_plain_line(self):
+        self.assertEqual(self.invoke("submit", "examples.pipeline:workflow")[0], 0)
+        path = Path(self.db).with_name("input.json")
+        path.write_text("[" * 200_000 + "]" * 200_000, encoding="utf-8")
+        configure = ("queue", "--configure", "examples.pipeline:workflow", "--max-active")
+        for arguments, message in (
+            (("inspect", "nope"), "retrace: unknown run: nope\n"),
+            (("runs", "--before", "nope"), "retrace: unknown run: nope\n"),
+            (("submit", "examples.pipeline:workflow", "--input-file", str(path)), "too deeply"),
+            ((*configure, str(2**63)), "64-bit"),
+        ):
+            with self.subTest(arguments=arguments[:2]):
+                code, _, err = self.invoke(*arguments)
+                self.assertEqual(code, 2)
+                self.assertIn(message, err)
+
     def test_broken_pipe_exits_quietly(self):
         self.assertEqual(self.invoke("submit", "examples.pipeline:workflow")[0], 0)
 

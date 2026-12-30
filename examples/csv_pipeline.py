@@ -8,7 +8,8 @@ from retrace import Task, Workflow
 
 
 def read_rows(path):
-    with Path(path).open(newline="", encoding="utf-8") as source:
+    # utf-8-sig also accepts the byte order mark that Excel's CSV UTF-8 export adds.
+    with Path(path).open(newline="", encoding="utf-8-sig") as source:
         reader = csv.DictReader(source)
         if reader.fieldnames != ["order_id", "amount_cents"]:
             raise ValueError("expected order_id,amount_cents columns")

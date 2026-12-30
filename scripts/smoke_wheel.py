@@ -32,7 +32,8 @@ with tempfile.TemporaryDirectory() as directory:
             "import retrace, sys; assert retrace.__version__ == sys.argv[1]; "
             "from importlib.resources import files; "
             "assert files('retrace').joinpath('static','index.html').is_file(); "
-            "assert files('retrace').joinpath('static','app.js').is_file()",
+            "assert files('retrace').joinpath('static','app.js').is_file(); "
+            "assert files('retrace').joinpath('static','theme.js').is_file()",
             version,
         ],
         cwd=root,

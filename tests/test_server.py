@@ -18,6 +18,21 @@ async def value(ctx):
 
 
 class ServerTests(unittest.TestCase):
+    def test_huge_cursor_and_missing_database_get_json_responses(self):
+        def get(path):
+            connection = http.client.HTTPConnection(*self.server.server_address, timeout=5)
+            self.addCleanup(connection.close)
+            connection.request("GET", path)
+            response = connection.getresponse()
+            return response.status, json.load(response)
+
+        status, body = get(f"/api/runs/{self.run_id}/events?after={10**30}")
+        self.assertEqual((status, body["events"]), (200, []))
+        self.path.rename(self.path.with_suffix(".moved"))
+        status, body = get("/api/runs")
+        self.assertEqual(status, 503)
+        self.assertIn("unavailable", body["error"])
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.path = Path(self.directory.name, "runs.db")

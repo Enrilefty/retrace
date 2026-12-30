@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 from collections.abc import Callable, Sequence
 
 from retrace.engine import Engine, RunResult
-from retrace.store import Store
+from retrace.store import LeaseLost, Store
 from retrace.workflow import Workflow
+
+_log = logging.getLogger("retrace")
 
 
 class Worker:
@@ -63,7 +66,9 @@ class Worker:
         ``once`` drains the currently available queue and waits for its claims
         to finish. ``on_result`` is called after each run completes; if it
         raises, no new runs are claimed, owned runs finish, and the first
-        callback error is re-raised. Setting
+        callback error is re-raised. Losing a lease abandons only that run:
+        polling continues, while ``once`` leaves the run alone and raises
+        ``LeaseLost`` after its other runs finish. Setting
         ``stop_event`` stops new claims and gives owned runs ``drain_timeout``
         seconds to finish before their coroutines are cancelled and paused.
         """
@@ -79,6 +84,8 @@ class Worker:
         active: dict[str, asyncio.Task[RunResult]] = {}
         results: list[RunResult] = []
         callback_error: Exception | None = None
+        lease_error: LeaseLost | None = None
+        abandoned: set[str] = set()
         stop_waiter = asyncio.create_task(stop_event.wait()) if stop_event else None
         drain_deadline: float | None = None
         loop = asyncio.get_running_loop()
@@ -94,7 +101,7 @@ class Worker:
                     if stop_event is not None and stop_event.is_set():
                         break
                     claimed = self.store.claim_next_any(
-                        self.workflows, self.engine.lease_ttl, exclude=tuple(active)
+                        self.workflows, self.engine.lease_ttl, exclude=(*active, *abandoned)
                     )
                     if claimed is None:
                         break
@@ -105,6 +112,8 @@ class Worker:
                 if not active:
                     if callback_error is not None:
                         raise callback_error
+                    if once and lease_error is not None:
+                        raise lease_error
                     if once or drain_deadline is not None:
                         return results
                     if stop_waiter is None:
@@ -124,7 +133,17 @@ class Worker:
                 for run_id, task in list(active.items()):
                     if task in done:
                         del active[run_id]
-                        result = await task
+                        try:
+                            result = await task
+                        except LeaseLost as exc:
+                            # Another worker may own it now; keep serving the rest.
+                            _log.warning("%s; its unfinished work can be reclaimed", exc)
+                            if once:
+                                # Reclaiming here could repeat forever if a task
+                                # keeps blocking the heartbeat past the lease.
+                                abandoned.add(run_id)
+                                lease_error = lease_error or exc
+                            continue
                         if once:
                             results.append(result)
                         if on_result is not None:

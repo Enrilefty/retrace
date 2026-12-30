@@ -170,7 +170,7 @@ def make_server(db_path: str | Path, port: int = 7760) -> ThreadingHTTPServer:
                 self.send_json(404, {"error": "run not found"})
             except ValueError:
                 self.send_json(400, {"error": "invalid request"})
-            except sqlite3.Error:
+            except (sqlite3.Error, FileNotFoundError):
                 self.send_json(503, {"error": "database unavailable; retry shortly"})
 
     return ThreadingHTTPServer(("127.0.0.1", port), Handler)

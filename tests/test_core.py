@@ -155,6 +155,27 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "failed")
         self.assertIn("TimeoutError", result.errors["slow"])
 
+    async def test_unusual_task_errors_are_recorded_as_failures(self):
+        class Unprintable(Exception):
+            def __str__(self):
+                raise RuntimeError("no message")
+
+        for error, expected in (
+            (asyncio.CancelledError(), "CancelledError"),
+            (OSError("bad name \udcff"), "OSError: bad name \\udcff"),
+            (Unprintable(), "Unprintable: <message unavailable>"),
+        ):
+
+            async def broken(ctx, error=error):
+                raise error
+
+            with self.subTest(expected=expected):
+                result = await self.engine.run(
+                    Workflow("unusual", (Task("broken", broken, retry=RetryPolicy(1)),))
+                )
+                self.assertEqual(result.status, "failed")
+                self.assertEqual(result.errors, {"broken": expected})
+
     async def test_cancel_then_resume_reuses_checkpoint(self):
         entered = asyncio.Event()
         calls = []

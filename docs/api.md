@@ -47,8 +47,10 @@ same DAG. Duplicate names, duplicate dependencies, missing dependencies, and cyc
 
 Default retry policy: three failed attempts, initial delay 0.25 s, max delay 30 s. Default
 per-attempt timeout: 60 s. Ordinary `Exception` subclasses, including JSON serialization
-failures and timeouts, are retryable under the configured budget. Cancellation is propagated,
-not treated as a failure. Return JSON-compatible, small values. Task exceptions are persisted
+failures and timeouts, are retryable under the configured budget. Cancelling the run or its
+engine is propagated, not treated as a failure. A `CancelledError` that a task raises on its
+own, for example by awaiting work that something else cancelled, is an ordinary failure.
+Return JSON-compatible, small values. Task exceptions are persisted
 as a type/message string capped at 4,000 characters; tracebacks are not persisted.
 
 ### Classify failures and spread retries
@@ -67,7 +69,7 @@ policy = RetryPolicy(
 subclasses. A matching error records one failed attempt and immediately fails the task;
 its descendants are blocked while independent branches can finish. Other `Exception`
 subclasses keep the configured failure budget. `TimeoutError` can also be excluded.
-Cancellation continues to propagate without consuming that budget.
+Cancelling the engine continues to propagate without consuming that budget.
 
 With `jitter=True`, each retry delay is sampled uniformly from zero up to the capped
 exponential delay. Retrace samples only when scheduling a retry, then commits the absolute
@@ -157,6 +159,10 @@ bounds tasks in each run. `poll_interval` defaults to one second. Workers on the
 must use separate `Store` connections to the same local SQLite file. `Store.claim_next` makes
 the queue selection and fenced lease assignment one transaction. A crash can still repeat an
 external side effect before its checkpoint; use `Context.idempotency_key` downstream.
+
+If a worker loses one run's lease, it abandons that run, logs a warning to the `retrace`
+logger, and keeps serving its others. A polling worker can reclaim the run once its lease
+expires. `serve(once=True)` does not reclaim it: other runs finish, then `LeaseLost` is raised.
 
 Use `Worker(store, (workflow_a, workflow_b), max_runs=4)` for a shared pool. Each claim picks
 the least recently served eligible definition, then its oldest run. This round-robin state is
@@ -255,7 +261,7 @@ if page:
     )
 ```
 
-Results sort by creation time descending, then run ID descending to resolve timestamp ties.
+Results sort by creation time descending, then insertion order descending to resolve timestamp ties.
 Use the last returned run's ID as the exclusive `before` cursor. Newer submissions do not
 shift later pages. The cursor run need not match your filters. It must still exist: pruning
 it makes the cursor invalid (`KeyError` in Python, exit code 2 in the CLI, HTTP 404).

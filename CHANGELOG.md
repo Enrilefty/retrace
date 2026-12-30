@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Keep a worker serving its other runs when one run loses its lease. Previously the worker stopped
+  and paused everything it owned.
+- Treat a `CancelledError` raised inside a task as a failed attempt instead of stopping the engine
+  or worker.
+- Record task errors whose text cannot be encoded or read, instead of aborting the run.
+- Read `--input-file` and `--payload-file` as bytes, so piped non-ASCII JSON is no longer corrupted
+  on Windows. Files with a byte order mark and UTF-16 files now work.
+- Stop an idle CLI worker as soon as SIGTERM arrives, not at its next poll.
+- List runs created within one clock tick newest first, instead of by random run ID.
+- Report oversized numbers, deeply nested JSON, and unknown run IDs as one plain error line.
+- Return JSON errors from the inspector API when the database is missing or a cursor is huge.
+- Keep the inspector journal complete when navigating during a slow poll.
+- Accept Excel's byte order mark in the CSV example.
+- Remove 18 unused website packages and update the rest to patched versions.
+
 - Dispatch runs in submission order when several are created within one clock tick. Ties were
   broken by random run ID, which was common on Windows.
 - Suggest a copyable recovery command in the inspector for failed, waiting, paused, interrupted,

@@ -25,14 +25,14 @@ def workflow_health(store: Store, *, since: float = 0, limit: int = 10000) -> di
     if type(limit) is not int or not 1 <= limit <= 10000:
         raise ValueError("limit must be an integer between 1 and 10000")
     captured_at = time.time()
-    selected = "SELECT id FROM runs WHERE created_at>=? ORDER BY created_at DESC,id DESC LIMIT ?"
+    selected = "SELECT id FROM runs WHERE created_at>=? ORDER BY created_at DESC,rowid DESC LIMIT ?"
     with store.transaction(immediate=False):
         total = store.db.execute(
             "SELECT COUNT(*) FROM runs WHERE created_at>=?", (since,)
         ).fetchone()[0]
         rows = store.db.execute(
             f"SELECT name,version,fingerprint,status,created_at,updated_at,lease_until,id "
-            f"FROM runs WHERE id IN ({selected}) ORDER BY created_at DESC,id DESC",
+            f"FROM runs WHERE id IN ({selected}) ORDER BY created_at DESC,rowid DESC",
             (since, limit),
         ).fetchall()
         attempts = store.db.execute(
