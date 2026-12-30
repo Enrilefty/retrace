@@ -5,6 +5,10 @@
   <a href="https://github.com/Sanjays2402/retrace/actions/workflows/ci.yml"><img src="https://github.com/Sanjays2402/retrace/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/python-3.11%20%E2%80%93%203.14-3776AB" alt="Python 3.11 to 3.14">
   <img src="https://img.shields.io/badge/runtime%20dependencies-0-50733c" alt="Zero runtime dependencies">
+  <img src="https://img.shields.io/badge/storage-SQLite-003B57" alt="Stored in SQLite">
+  <img src="https://img.shields.io/badge/typing-typed-3776AB" alt="Typed package">
+  <img src="https://img.shields.io/badge/status-early%20alpha-ca9e3a" alt="Early alpha">
+  <a href="https://sanjays2402.github.io/retrace/docs/"><img src="https://img.shields.io/badge/docs-website-50733c" alt="Documentation website"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-50733c" alt="MIT license"></a>
 </p>
 
@@ -27,35 +31,52 @@ with zero Python runtime dependencies. It is MIT licensed and not yet published 
   <a href="https://sanjays2402.github.io/retrace/docs/choosing-retrace/">Is Retrace a fit?</a>
 </p>
 
-[![Retrace inspector showing a recovered workflow](docs/assets/feature-recovered.png)](https://sanjays2402.github.io/retrace/)
+<p align="center">
+  <a href="https://sanjays2402.github.io/retrace/#inspector"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/inspector-dark.png">
+    <img src="docs/assets/inspector-light.png" alt="Retrace inspector showing a failed run, its dependency graph, and the suggested retry commands">
+  </picture></a>
+</p>
 
-**[Try the recovery playground →](https://sanjays2402.github.io/retrace/)** · [Install locally](#quickstart)
+<p align="center">
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#define-a-workflow-in-ordinary-python">Define a workflow</a> ·
+  <a href="#queue-work-across-local-processes">Queue work</a> ·
+  <a href="#investigate-a-run">Investigate</a> ·
+  <a href="#recovery-and-maintenance">Recover</a> ·
+  <a href="#guarantees-and-boundaries">Guarantees</a> ·
+  <a href="#contribute">Contribute</a>
+</p>
 
 ## Features
 
-- **Durable checkpoints.** Each step's output is committed to SQLite before the next step runs.
-  Resume reuses them; completed steps are never replayed.
-- **DAG pipelines in plain Python.** Async task functions, declared dependencies, cycle
-  detection, topological execution.
-- **Retries that survive crashes.** Backoff deadlines and attempt history are persisted, so a
-  retry schedule continues after the process dies. Mark errors non-retryable to fail fast.
-- **Crash recovery by lease.** Workers hold a heartbeat lease on their runs. A dead worker's
-  lease expires and another worker picks the run up; stale workers are fenced and cannot
-  commit after ownership moves.
-- **Durable signals.** Tasks can wait for an external decision without holding a worker;
-  `retrace signal` delivers a one-shot payload that wakes them.
-- **Local multi-process queue.** Any number of workers share one database file, claim runs
-  atomically, and drain gracefully on SIGTERM. Idempotent submission keys deduplicate
-  retries, and delayed dispatch schedules work for later.
-- **Versioned definitions.** A workflow fingerprint prevents changed code from reusing stale
+**Survive failure**
+
+- **Durable checkpoints.** Each step's output is committed to SQLite before its dependents run.
+  Resuming reuses it; completed steps are never replayed.
+- **Crash recovery by lease.** A dead worker's lease expires and another worker picks the run up.
+  Stale workers are fenced and cannot commit after ownership moves.
+- **Retries that outlive the process.** Backoff deadlines and attempt history are persisted. Mark
+  errors non-retryable to fail fast.
+- **Versioned definitions.** A workflow fingerprint stops changed code from reusing stale
   checkpoints. Bump `Workflow.version` when behavior changes.
-- **Read-only inspector.** Dependency graph, attempt timeline, worker epochs, checkpoint
-  outputs, and a searchable event journal on loopback, with no mutation routes.
-- **Operational visibility.** Failure rates, p50/p95 latency, recovered runs, and expired
-  leases over 24h/7d/30d, threshold checks with scriptable exit codes, and Prometheus gauges
-  for queue depth and wait age.
-- **Safe maintenance.** Checked database backups, retention previews that protect unfinished
-  work, and diagnostic reports and Perfetto traces for postmortems.
+
+**Run real work**
+
+- **DAGs in plain Python.** Async functions with declared dependencies and cycle detection.
+- **Local multi-process queue.** Any number of workers share one database file, claim runs
+  atomically, and drain on SIGTERM. Submission keys deduplicate; delays schedule work for later.
+- **Durable signals.** Wait for an external decision without holding a worker.
+
+**See what happened**
+
+- **Read-only inspector.** Dependency graph, attempt timeline, worker epochs, inputs, outputs,
+  and a searchable journal, with the recovery command to copy when a run is stuck.
+- **Terminal tools.** Readable run tables, a live event stream, and Mermaid diagrams.
+- **Health and metrics.** Failure rates, p50/p95 latency, and expired leases, with scriptable
+  threshold checks and Prometheus gauges.
+- **Safe maintenance.** Checked backups, retention previews that protect unfinished work, and
+  diagnostic reports and Perfetto traces for postmortems.
 
 ## Quickstart
 
@@ -117,8 +138,12 @@ workflow = Workflow(
     "analytics",
     (
         Task("extract", extract),
-        Task("fetch_price", fetch_price, needs=("extract",),
-             retry=RetryPolicy(max_attempts=5, initial_delay=1.0, max_delay=60.0)),
+        Task(
+            "fetch_price",
+            fetch_price,
+            needs=("extract",),
+            retry=RetryPolicy(max_attempts=5, initial_delay=1.0, max_delay=60.0),
+        ),
         Task("summarize", summarize, needs=("fetch_price",)),
     ),
     version="1",
@@ -157,16 +182,69 @@ shows backlog, capacity limits, signal waits, and expired leases ready for recov
 
 ## Investigate a run
 
-The read-only local inspector combines a dependency graph, attempt timeline, worker epochs,
-checkpoint outputs, and a searchable event journal. Expand the live list up to 1,000 runs,
-filter for work needing attention, or save a permalink to a selected run and step.
+`retrace serve` opens a read-only local inspector. When a run is failed, waiting, or interrupted,
+it suggests the recovery command to copy.
+
+| Every attempt on a timeline | Inputs and signals |
+| :---: | :---: |
+| [![Attempt timeline showing three failed charge_cards attempts](docs/assets/inspector-timeline.png)](docs/assets/inspector-timeline.png) | [![A release run waiting for an approval signal, with its input](docs/assets/inspector-signals.png)](docs/assets/inspector-signals.png) |
+
+Prefer the terminal? List runs, then look inside one:
+
+```console
+$ retrace --db jobs.db runs --format table
+RUN ID              WORKFLOW           STATUS     CREATED              ELAPSED
+orders-2042         order-settlement   pending    2026-12-29 16:54:33  0.0s
+orders-2041         order-settlement   failed     2026-12-29 16:54:32  1.3s
+release-42          release-train      waiting    2026-12-29 16:54:31  0.6s
+docs-318            document-indexing  succeeded  2026-12-29 16:54:27  3.6s
+nightly-2026-12-28  nightly-backup     succeeded  2026-12-29 16:54:27  0.6s
+nightly-2026-12-27  nightly-backup     succeeded  2026-12-29 16:54:26  0.6s
+nightly-2026-12-26  nightly-backup     succeeded  2026-12-29 16:54:25  0.6s
+
+$ retrace --db jobs.db inspect orders-2041 --format table
+orders-2041
+order-settlement v1 - failed - 1.3s
+
+STEP          STATUS     ATTEMPTS  LAST ATTEMPT  DETAIL
+extract       succeeded  1         0.1s
+validate      succeeded  1         0.1s
+charge_cards  failed     3         0.2s          ConnectionError: payments sandbox returned 503 Service Unavailable
+tax           succeeded  1         0.3s
+receipts      blocked    0         -
+report        blocked    0         -
+```
+
+`retrace graph --run orders-2041` prints the same run as a Mermaid diagram for an issue or pull
+request:
+
+```mermaid
+flowchart LR
+    t0["charge_cards<br/>failed"]:::failed
+    t1["extract<br/>succeeded"]:::succeeded
+    t2["receipts<br/>blocked"]:::blocked
+    t3["report<br/>blocked"]:::blocked
+    t4["tax<br/>succeeded"]:::succeeded
+    t5["validate<br/>succeeded"]:::succeeded
+    t5 --> t0
+    t0 --> t2
+    t4 --> t2
+    t2 --> t3
+    t5 --> t4
+    t1 --> t5
+    classDef succeeded fill:#eaf4e7,stroke:#72a34c,color:#1f3b2b
+    classDef failed fill:#fbece7,stroke:#d68d72,color:#43261f
+    classDef blocked fill:#fbece7,stroke:#d68d72,color:#43261f,stroke-dasharray:4
+```
+
+Export or stream the details. JSON is the default for scripts:
 
 ```bash
 retrace --db jobs.db runs --status failed --status waiting
-retrace --db jobs.db runs --workflow analytics --limit 25
+retrace --db jobs.db events <RUN_ID> --follow          # stream until the run finishes
+retrace --db jobs.db events <RUN_ID> > events.jsonl
 retrace --db jobs.db report <RUN_ID> > run.report.json
 retrace --db jobs.db trace <RUN_ID> > run.trace.json
-retrace --db jobs.db events <RUN_ID> > events.jsonl
 ```
 
 **Download report** captures checkpoint metadata, attempt history, signal names, and recent
@@ -245,7 +323,7 @@ and [security guidance](https://sanjays2402.github.io/retrace/docs/security/).
 
 The [public recovery playground](https://sanjays2402.github.io/retrace/) needs no account or
 install. It demonstrates checkpoint reuse, worker crashes, signal gates, journal search, and
-theme switching on **synthetic browser data**; the Python engine and local inspector persist
+theme switching on **synthetic browser data**, and tours the real inspector. The Python engine and local inspector persist
 actual runs to SQLite.
 
 | Worker interrupted · green | Run recovered · blue |
@@ -253,13 +331,16 @@ actual runs to SQLite.
 | [![Workflow interrupted with committed checkpoints](docs/assets/feature-interrupted.png)](docs/assets/feature-interrupted.png) | [![Workflow recovered after checkpoint reuse](docs/assets/feature-recovered.png)](docs/assets/feature-recovered.png) |
 
 <details>
-<summary>More screenshots: signal gates and four color themes</summary>
+<summary>More screenshots: a completed run, signal gates, and four color themes</summary>
+
+[![Document-indexing run in the inspector with a retried embedding step](docs/assets/inspector-graph.png)](docs/assets/inspector-graph.png)
 
 [![Signal-gated workflow waiting for approval without holding a worker](docs/assets/feature-signal-wait.png)](docs/assets/feature-signal-wait.png)
 
 | Green · dark | Red · light |
 | :---: | :---: |
 | [![Green dark theme](docs/assets/theme-green.png)](docs/assets/theme-green.png) | [![Red light theme](docs/assets/theme-red.png)](docs/assets/theme-red.png) |
+
 | Yellow · light | Blue · dark |
 | :---: | :---: |
 | [![Yellow light theme](docs/assets/theme-yellow.png)](docs/assets/theme-yellow.png) | [![Blue dark theme](docs/assets/theme-blue.png)](docs/assets/theme-blue.png) |

@@ -2003,3 +2003,17 @@ body {
 :root[data-theme="dark"][data-accent]:not([data-accent="green"]) .theme-toggle { background: color-mix(in srgb, var(--tone-bright) 20%, var(--tone-deep)) !important; border-color: var(--tone-mid); color: var(--tone-on-dark) !important; }
 :root[data-theme="dark"][data-accent]:not([data-accent="green"]) .hero-secondary { background: var(--tone-deep); border-color: var(--tone-mid); color: #fff; }
 :root[data-theme="dark"][data-accent]:not([data-accent="green"]) .badge:not(.running):not(.interrupted) { background: color-mix(in srgb, var(--tone-bright) 19%, var(--tone-deep)); color: var(--tone-on-dark); }
+
+/* Tour of the real local inspector. */
+.tour-shot { display: block; border: 1px solid var(--border); border-radius: 11px; overflow: hidden; }
+.tour-shot img { display: block; width: 100%; height: auto; }
+.tour-notes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 16px 0; }
+.tour-notes > div { display: flex; gap: 12px; }
+.tour-notes span { display: flex; flex-direction: column; gap: 5px; }
+.tour-notes strong { font-size: 13px; }
+.tour-notes small { font-size: 12px; line-height: 1.55; color: var(--muted); }
+.tour .signal-header code { font-family: var(--mono); font-size: .9em; }
+.terminal.tour-terminal { width: 100%; max-width: none; min-width: 0; }
+.tour-terminal pre { margin: 0; padding: 18px; border: 0; background: transparent; color: #d9e9d2; font: 12px/1.7 var(--mono); white-space: pre; overflow-x: auto; max-height: none; }
+:root[data-theme="dark"] .tour-terminal pre { background: transparent; color: #d9e9d2; }
+@media (max-width: 900px) { .tour-notes { grid-template-columns: 1fr; } }
