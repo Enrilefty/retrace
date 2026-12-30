@@ -90,7 +90,9 @@ with Store("jobs.db") as store:
     result = await engine.resume(workflow, run_id)
 ```
 
-`Engine.run(workflow, input)` creates and executes a new run in one call. `Store.create` plus
+`Engine.run(workflow, input)` creates and executes a new run in one call;
+`Engine.run(workflow, input, key="order-42")` makes that call idempotent, so a repeated
+submission resumes or returns the original run instead of executing a duplicate. `Store.create` plus
 `Engine.resume` lets a caller save the run ID first. Both execution methods return `RunResult`
 with `run_id`, `status`, `outputs` of succeeded tasks, and `errors` of failed tasks. A terminal
 failed workflow returns a result with `status="failed"`; infrastructure/ownership errors raise.
@@ -214,7 +216,8 @@ Omit the selection to retry all failed steps. `RetryPlan` contains sorted tuples
 
 `Store.retry_failed(workflow, run_id, task_names=None)` performs the atomic reset without starting
 a worker and returns the applied plan. Follow it with `Engine.resume`. `Engine.retry` combines
-those two operations. Retry is valid only for failed runs and currently failed selected steps;
+those two operations. Retry is valid for failed runs, and for a run parked `waiting` on a signal whose
+independent branch has already failed, and only for currently failed selected steps;
 empty, duplicate, unknown, blocked, or successful selections are rejected with `ValueError`.
 Live ownership raises `RunBusy`; changed definitions raise `DefinitionMismatch`.
 
@@ -259,6 +262,16 @@ it makes the cursor invalid (`KeyError` in Python, exit code 2 in the CLI, HTTP 
 Run status can change between requests, so pagination is a live view, not a frozen snapshot.
 Stop when a page is empty. Limits retain the existing bounds of 1–1000 (default 100).
 Queries remain read-only and return the existing JSON array of summaries.
+
+For reading in a terminal, print an aligned table instead:
+
+```bash
+retrace --db jobs.db runs --status failed --status waiting --format table
+```
+
+The table shows full run IDs, local creation time, and elapsed time. It marks a `running` run
+whose lease has passed as `running (lease expired)`. Unusual characters in run IDs are escaped.
+The table layout may change between versions, so scripts should keep using the default JSON.
 
 ## Measure workflow health
 
@@ -512,7 +525,11 @@ retrace --db jobs.db retry my_pipeline:workflow <RUN_ID> --task fetch --dry-run
 retrace --db jobs.db retry my_pipeline:workflow <RUN_ID> --task fetch
 retrace --db jobs.db runs
 retrace --db jobs.db inspect <RUN_ID>
+retrace --db jobs.db inspect <RUN_ID> --format table
+retrace --db jobs.db graph --run <RUN_ID>
+retrace graph my_pipeline:workflow
 retrace --db jobs.db events <RUN_ID> --after 42
+retrace --db jobs.db events <RUN_ID> --follow
 retrace --db jobs.db backup backups/before-cleanup.db
 retrace --db jobs.db prune --older-than 30
 retrace --db jobs.db serve --port 7760
@@ -521,10 +538,16 @@ retrace --db jobs.db serve --port 7760
 Workflow imports are trusted Python and execute module-level code. The current working directory
 is added temporarily to the import path so project-local definitions are importable.
 
-`metrics`, `health`, `runs`, `inspect`, `events`, `report`, `backup`, `prune` without `--apply`, and `retry --dry-run` open read-only connections and never create
+`metrics`, `health`, `runs`, `inspect`, `events`, `graph --run`, `report`, `backup`, `prune` without `--apply`, and `retry --dry-run` open read-only connections and never create
 a missing database. Run IDs and progress guidance go to stderr; structured results go to stdout. `events` emits JSONL
 in ascending event-ID order, fetching every page. The `--after` cursor is exclusive; IDs are
-monotonic across the database and may have gaps within a run.
+monotonic across the database and may have gaps within a run. `events --follow` prints the
+existing journal, then keeps printing new events until the run succeeds, fails, or is cancelled.
+It keeps waiting through retries, pauses, and signal waits, checking every `--poll-interval`
+seconds (default 0.5). It exits `0` whatever the final status is; read the last event to tell.
+
+`inspect --format table` lists steps in dependency order with their status, attempts, latest
+attempt duration, and a one-line error. It omits inputs and outputs, but error text is shown.
 
 Exit codes: `0` success, `1` terminal workflow failure (or a configured health threshold breach), `2` invalid input/definition or an
 infrastructure error, `130` graceful keyboard interruption. Health checks additionally use `3`
@@ -535,6 +558,21 @@ Ctrl-C pauses active work; a hard kill leaves a lease that must expire before re
 `worker --once` prints a JSON array of
 completed runs; a continuous worker emits one JSON object per completed run. Individual task
 failures appear in each result and do not stop the worker process.
+
+## Draw a workflow or run
+
+`graph` prints a [Mermaid](https://mermaid.js.org) flowchart, which GitHub renders inside a
+`mermaid` code block in READMEs, issues, and pull requests:
+
+```bash
+retrace graph examples.approval:workflow          # the definition; no database needed
+retrace --db jobs.db graph --run <RUN_ID>         # a recorded run, with step statuses
+```
+
+Hexagons are steps that wait for a signal. Run diagrams label every step with its status and
+never include inputs, outputs, or errors; workflow, step, and signal names stay visible. Drawing
+a definition imports its module, while `--run` reads only the database. In Python, use
+`retrace.graph.mermaid(workflow.manifest)`.
 
 ## Prometheus monitoring
 
@@ -641,6 +679,24 @@ API responses are JSON; `/metrics` uses Prometheus text. All responses use `Cach
 connection. Unknown resources return `404`, invalid cursor values `400`, forbidden Host/Origin
 headers `403`, and database access errors `503`. There are no write routes, authentication tokens,
 or remote bind options. See [SECURITY.md](../SECURITY.md) before using real data.
+
+## Suggested next step in the inspector
+
+A run that is failed, waiting, paused, queued, or interrupted shows the command that moves it
+forward: `retry` for failed steps, `signal` for a missing decision, `resume` after an interruption,
+or `worker` for queued work. **Copy** puts the command on the clipboard; the inspector itself stays
+read-only and never runs it. Replace `MODULE:ATTRIBUTE` with your workflow, because the database
+does not record where it was imported from. Run IDs containing anything other than letters,
+digits, `.`, `_`, and `-` appear as `RUN_ID` so that a stored value cannot alter a pasted command.
+
+The **Input & signals** tab shows the run input, every signal the workflow waits for, and the
+payloads received so far.
+
+The dependency graph shows each step's status, how long its latest attempt took, and the attempt
+count when there was more than one. The browser tab title shows the selected run's status.
+
+Press `/` to search, and `j` or `k` to select the next or previous run in the list. The theme
+follows your system setting until you choose one; the choice is saved in the browser.
 
 ## Journal filtering in the inspector
 
