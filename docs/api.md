@@ -263,6 +263,16 @@ Run status can change between requests, so pagination is a live view, not a froz
 Stop when a page is empty. Limits retain the existing bounds of 1–1000 (default 100).
 Queries remain read-only and return the existing JSON array of summaries.
 
+For reading in a terminal, print an aligned table instead:
+
+```bash
+retrace --db jobs.db runs --status failed --status waiting --format table
+```
+
+The table shows full run IDs, local creation time, and elapsed time. It marks a `running` run
+whose lease has passed as `running (lease expired)`. Unusual characters in run IDs are escaped.
+The table layout may change between versions, so scripts should keep using the default JSON.
+
 ## Measure workflow health
 
 The local inspector's **Workflow health** panel compares workflow definitions over 24 hours,
@@ -516,6 +526,7 @@ retrace --db jobs.db retry my_pipeline:workflow <RUN_ID> --task fetch
 retrace --db jobs.db runs
 retrace --db jobs.db inspect <RUN_ID>
 retrace --db jobs.db events <RUN_ID> --after 42
+retrace --db jobs.db events <RUN_ID> --follow
 retrace --db jobs.db backup backups/before-cleanup.db
 retrace --db jobs.db prune --older-than 30
 retrace --db jobs.db serve --port 7760
@@ -527,7 +538,10 @@ is added temporarily to the import path so project-local definitions are importa
 `metrics`, `health`, `runs`, `inspect`, `events`, `report`, `backup`, `prune` without `--apply`, and `retry --dry-run` open read-only connections and never create
 a missing database. Run IDs and progress guidance go to stderr; structured results go to stdout. `events` emits JSONL
 in ascending event-ID order, fetching every page. The `--after` cursor is exclusive; IDs are
-monotonic across the database and may have gaps within a run.
+monotonic across the database and may have gaps within a run. `events --follow` prints the
+existing journal, then keeps printing new events until the run succeeds, fails, or is cancelled.
+It keeps waiting through retries, pauses, and signal waits, checking every `--poll-interval`
+seconds (default 0.5). It exits `0` whatever the final status is; read the last event to tell.
 
 Exit codes: `0` success, `1` terminal workflow failure (or a configured health threshold breach), `2` invalid input/definition or an
 infrastructure error, `130` graceful keyboard interruption. Health checks additionally use `3`
@@ -644,6 +658,21 @@ API responses are JSON; `/metrics` uses Prometheus text. All responses use `Cach
 connection. Unknown resources return `404`, invalid cursor values `400`, forbidden Host/Origin
 headers `403`, and database access errors `503`. There are no write routes, authentication tokens,
 or remote bind options. See [SECURITY.md](../SECURITY.md) before using real data.
+
+## Suggested next step in the inspector
+
+A run that is failed, waiting, paused, queued, or interrupted shows the command that moves it
+forward: `retry` for failed steps, `signal` for a missing decision, `resume` after an interruption,
+or `worker` for queued work. **Copy** puts the command on the clipboard; the inspector itself stays
+read-only and never runs it. Replace `MODULE:ATTRIBUTE` with your workflow, because the database
+does not record where it was imported from. Run IDs containing anything other than letters,
+digits, `.`, `_`, and `-` appear as `RUN_ID` so that a stored value cannot alter a pasted command.
+
+The **Input & signals** tab shows the run input, every signal the workflow waits for, and the
+payloads received so far.
+
+Press `/` to search, and `j` or `k` to select the next or previous run in the list. The theme
+follows your system setting until you choose one; the choice is saved in the browser.
 
 ## Journal filtering in the inspector
 

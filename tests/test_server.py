@@ -45,7 +45,7 @@ class ServerTests(unittest.TestCase):
         return status, headers, body
 
     def test_assets_and_security_headers(self):
-        for path in ("/", "/style.css", "/app.js", "/mark.svg"):
+        for path in ("/", "/style.css", "/app.js", "/theme.js", "/mark.svg"):
             status, headers, body = self.request(path)
             self.assertEqual(status, 200)
             self.assertTrue(body)

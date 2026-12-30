@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Dispatch runs in submission order when several are created within one clock tick. Ties were
+  broken by random run ID, which was common on Windows.
+- Suggest a copyable recovery command in the inspector for failed, waiting, paused, interrupted,
+  and queued runs.
+- Show run input and signal payloads in a new inspector tab.
+- Add a dark inspector theme that follows the system setting, and `/`, `j`, `k` shortcuts.
+- Keep text selections in the inspector while it polls, and show long durations and older dates
+  in readable form.
+- Add `events --follow` to stream a run's journal, and `runs --format table` for terminals.
+
 - Add dependency-free Prometheus queue gauges through `/metrics`, the CLI, and Python.
 - Export coherent state counts, configured limits, and oldest eligible waits without run payloads.
 - Document same-host scraping, alert rules, absent samples, and definition-level cardinality.

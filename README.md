@@ -117,8 +117,12 @@ workflow = Workflow(
     "analytics",
     (
         Task("extract", extract),
-        Task("fetch_price", fetch_price, needs=("extract",),
-             retry=RetryPolicy(max_attempts=5, initial_delay=1.0, max_delay=60.0)),
+        Task(
+            "fetch_price",
+            fetch_price,
+            needs=("extract",),
+            retry=RetryPolicy(max_attempts=5, initial_delay=1.0, max_delay=60.0),
+        ),
         Task("summarize", summarize, needs=("fetch_price",)),
     ),
     version="1",
@@ -163,11 +167,15 @@ filter for work needing attention, or save a permalink to a selected run and ste
 
 ```bash
 retrace --db jobs.db runs --status failed --status waiting
-retrace --db jobs.db runs --workflow analytics --limit 25
+retrace --db jobs.db runs --workflow analytics --limit 25 --format table
 retrace --db jobs.db report <RUN_ID> > run.report.json
 retrace --db jobs.db trace <RUN_ID> > run.trace.json
 retrace --db jobs.db events <RUN_ID> > events.jsonl
+retrace --db jobs.db events <RUN_ID> --follow   # stream until the run finishes
 ```
+
+For a run that is failed, waiting, or interrupted, the inspector suggests the recovery
+command to copy.
 
 **Download report** captures checkpoint metadata, attempt history, signal names, and recent
 events in one snapshot. Inputs, outputs, payloads, and exception messages are omitted by

@@ -20,6 +20,7 @@ from retrace.trace import export_trace
 _ASSETS = {
     "/": ("index.html", "text/html"),
     "/app.js": ("app.js", "text/javascript"),
+    "/theme.js": ("theme.js", "text/javascript"),
     "/style.css": ("style.css", "text/css"),
     "/mark.svg": ("mark.svg", "image/svg+xml"),
 }
@@ -74,9 +75,7 @@ def make_server(db_path: str | Path, port: int = 7760) -> ThreadingHTTPServer:
             self.do_GET()
 
         def _method_not_allowed(self) -> None:
-            self.send_json(
-                405, {"error": "read-only inspector"}, {"Allow": "GET, HEAD"}
-            )
+            self.send_json(405, {"error": "read-only inspector"}, {"Allow": "GET, HEAD"})
 
         do_POST = _method_not_allowed
         do_PUT = _method_not_allowed

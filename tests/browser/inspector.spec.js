@@ -580,3 +580,157 @@ test("queue outage preserves inspection and refresh recovers to an empty queue",
   );
   await expect(page.locator("#queue-scope")).toContainText("0 definitions");
 });
+
+test("run input and signals are readable and survive reload", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.getByRole("tab", { name: "Input & signals" }).click();
+  await expect(page.locator("#run-input")).toContainText('"crash": false');
+  await expect(page.locator("#data-view")).toContainText(
+    "does not wait for any signals",
+  );
+  await expect(page).toHaveURL(/view=data/);
+  await page.reload();
+  await expect(page.locator("#run-input")).toBeVisible();
+  await page.locator(".run-card").filter({ hasText: "waiting-run" }).click();
+  await expect(page.locator(".signal-row")).toContainText("go");
+  await expect(page.locator(".signal-row")).toContainText("Not received");
+});
+
+test("received signal payloads render as text", async ({ page }) => {
+  await page.route(/\/api\/runs\/[^/?]+$/, async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.signals = [
+      {
+        name: "go",
+        payload: "<img src=x onerror=window.pwned=1>",
+        received_at: 1700000000,
+      },
+    ];
+    await route.fulfill({ response, json });
+  });
+  await page.goto("/");
+  await page.getByRole("tab", { name: "Input & signals" }).click();
+  await expect(page.locator(".signal-row pre")).toContainText("<img src=x");
+  await expect(page.locator("#data-view img")).toHaveCount(0);
+  expect(await page.evaluate(() => window.pwned)).toBeUndefined();
+});
+
+test("stuck runs suggest a command that can be copied", async ({
+  page,
+  context,
+}) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto("/");
+  await expect(page.locator("#run-status")).toHaveText("succeeded");
+  await expect(page.locator("#next-step")).toBeHidden();
+  await page.locator(".run-card").filter({ hasText: "failed-run" }).click();
+  await expect(page.locator("#next-step h3")).toContainText("1 failed step");
+  const id = (await page.locator("#run-id").textContent()).replace(
+    "RUN / ",
+    "",
+  );
+  const preview = `retrace retry MODULE:ATTRIBUTE ${id} --dry-run`;
+  await expect(page.locator("#next-step code").first()).toHaveText(preview);
+  const copy = page.locator("#next-step [data-copy]").first();
+  await copy.click();
+  await expect(copy).toHaveText("Copied");
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+    preview,
+  );
+  await expect(copy).toHaveText("Copy");
+  await page.locator(".run-card").filter({ hasText: "waiting-run" }).click();
+  await expect(page.locator("#next-step h3")).toHaveText(
+    "Waiting for a signal: go",
+  );
+  await expect(page.locator("#next-step code")).toContainText(
+    " go --payload-file payload.json",
+  );
+});
+
+test("suggested commands match each unfinished state and never embed unsafe run IDs", async ({
+  page,
+}) => {
+  let change = {};
+  await page.route(/\/api\/runs\/[^/?]+$/, async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    Object.assign(json.run, change);
+    await route.fulfill({ response, json });
+  });
+  await page.goto("/");
+  const command = page.locator("#next-step code");
+  change = { id: "$(calc) & x", status: "paused" };
+  await expect(command).toHaveText("retrace resume MODULE:ATTRIBUTE RUN_ID");
+  await expect(page.locator("#next-step")).not.toContainText("calc");
+  change = { status: "running", lease_until: 1 };
+  await expect(page.locator("#next-step h3")).toContainText("lease expired");
+  await expect(command).toContainText("retrace resume");
+  change = { status: "running", lease_until: 9999999999 };
+  await expect(page.locator("#next-step")).toBeHidden();
+  change = { status: "pending", ready_at: 0 };
+  await expect(page.locator("#next-step h3")).toContainText("Queued");
+  change = { status: "pending", ready_at: 9999999999 };
+  await expect(page.locator("#next-step h3")).toContainText("Scheduled for");
+  await expect(command).toHaveText("retrace worker MODULE:ATTRIBUTE");
+});
+
+test("theme follows the system until toggled, then persists", async ({
+  page,
+}) => {
+  const background = () =>
+    page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.goto("/");
+  await expect(page.locator(".node")).toHaveCount(8);
+  const light = await background();
+  await page.emulateMedia({ colorScheme: "dark" });
+  await expect.poll(background).not.toBe(light);
+  await expect(page.locator("#theme-toggle")).toHaveText("Light theme");
+  await page.locator("#theme-toggle").click();
+  await expect.poll(background).toBe(light);
+  await page.reload();
+  expect(await background()).toBe(light);
+  await expect(page.locator("#theme-toggle")).toHaveText("Dark theme");
+});
+
+test("polling keeps a text selection in checkpoint output", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.locator('[data-task="embed"]').click();
+  await expect(page.locator("#task-output")).toContainText("512");
+  await page
+    .locator("#task-output")
+    .evaluate((element) => getSelection().selectAllChildren(element));
+  const selected = () => page.evaluate(() => getSelection().toString());
+  expect(await selected()).toContain("512");
+  for (let poll = 0; poll < 2; poll++)
+    await page.waitForResponse((response) =>
+      response.url().includes("/events?after="),
+    );
+  await page.waitForTimeout(200);
+  expect(await selected()).toContain("512");
+});
+
+test("keyboard moves between runs without hijacking text fields", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await expect(page.locator(".node")).toHaveCount(8);
+  const cards = page.locator(".run-card");
+  await page.keyboard.press("k");
+  await expect(cards.nth(0)).toHaveAttribute("aria-pressed", "true");
+  await page.keyboard.press("j");
+  await expect(cards.nth(1)).toHaveAttribute("aria-pressed", "true");
+  await page.keyboard.press("k");
+  await expect(cards.nth(0)).toHaveAttribute("aria-pressed", "true");
+  await page.keyboard.press("/");
+  await expect(page.locator("#search")).toBeFocused();
+  await page.keyboard.type("j/k");
+  await expect(page.locator("#search")).toHaveValue("j/k");
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#search")).not.toBeFocused();
+});

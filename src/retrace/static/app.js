@@ -26,10 +26,36 @@ const state = {
 };
 const badge = (status) =>
   `<span class="badge ${escapeHTML(status)}">${escapeHTML(status)}</span>`;
-const duration = (seconds) =>
-  seconds < 1 ? `${Math.round(seconds * 1000)} ms` : `${seconds.toFixed(1)} s`;
+const duration = (seconds) => {
+  if (seconds < 1) return `${Math.round(Math.max(0, seconds) * 1000)} ms`;
+  if (seconds < 60) return `${seconds.toFixed(1)} s`;
+  const total = Math.floor(seconds);
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  if (days) return `${days}d ${hours}h`;
+  return hours ? `${hours}h ${minutes}m` : `${minutes}m ${total % 60}s`;
+};
 const clock = (seconds) =>
   new Date(seconds * 1000).toLocaleTimeString([], { hour12: false });
+const fullTime = (seconds) => new Date(seconds * 1000).toLocaleString();
+// A bare clock time is ambiguous once history spans more than one day.
+const when = (seconds) =>
+  new Date(seconds * 1000).toDateString() === new Date().toDateString()
+    ? clock(seconds)
+    : `${new Date(seconds * 1000).toLocaleDateString([], { month: "short", day: "numeric" })} ${clock(seconds)}`;
+// Polling redraws every second. Leave unchanged content alone so it does not
+// clear a text selection or drop focus while someone is reading or copying.
+const rendered = new WeakMap();
+function setHTML(element, html) {
+  if (rendered.get(element) === html) return;
+  element.innerHTML = html;
+  rendered.set(element, html);
+}
+function setText(element, text) {
+  if (element.textContent !== text) element.textContent = text;
+}
+const VIEWS = ["graph", "timeline", "epochs", "data"];
 const effective = (run) =>
   run.status === "running" && run.lease_until < Date.now() / 1000
     ? "interrupted"
@@ -72,14 +98,17 @@ function renderRuns() {
           ? needsAttention(r)
           : r.status === state.filter)),
   );
-  $("run-list").innerHTML = runs.length
-    ? runs
-        .map(
-          (r) =>
-            `<button class="run-card ${r.id === state.selected ? "selected" : ""}" data-run="${escapeHTML(r.id)}" aria-pressed="${r.id === state.selected}"><span class="name">${escapeHTML(r.name)}</span><span class="id">${escapeHTML(r.id.slice(0, 20))}</span><span class="row">${badge(effective(r))}<time>${clock(r.created_at)}</time></span></button>`,
-        )
-        .join("")
-    : '<p class="no-results">No matching runs.<br>Try another search or run <code>retrace demo</code>.</p>';
+  setHTML(
+    $("run-list"),
+    runs.length
+      ? runs
+          .map(
+            (r) =>
+              `<button class="run-card ${r.id === state.selected ? "selected" : ""}" data-run="${escapeHTML(r.id)}" aria-pressed="${r.id === state.selected}"><span class="name">${escapeHTML(r.name)}</span><span class="id">${escapeHTML(r.id.slice(0, 20))}</span><span class="row">${badge(effective(r))}<time title="${escapeHTML(fullTime(r.created_at))}">${escapeHTML(when(r.created_at))}</time></span></button>`,
+          )
+          .join("")
+      : '<p class="no-results">No matching runs.<br>Try another search or run <code>retrace demo</code>.</p>',
+  );
   if (focusedRun) {
     [...document.querySelectorAll("[data-run]")]
       .find((node) => node.dataset.run === focusedRun)
@@ -131,27 +160,29 @@ function renderGraph(detail) {
   applyZoom();
   $("graph").style.width = `${width}px`;
   $("graph").style.height = `${height}px`;
-  $("graph").innerHTML =
+  setHTML(
+    $("graph"),
     `<svg width="${width}" height="${height}" aria-hidden="true">${paths}</svg>` +
-    definitions
-      .map((t) => {
-        const p = positions.get(t.name),
-          s = detail.tasks[t.name];
-        const icon =
-          s.status === "succeeded"
-            ? "✓"
-            : s.status === "failed"
-              ? "!"
-              : s.status === "cancelled"
-                ? "×"
-                : s.status === "running"
-                  ? "◌"
-                  : s.status === "waiting"
-                    ? "◇"
-                    : "·";
-        return `<button class="node ${escapeHTML(s.status)} ${t.name === state.task ? "selected" : ""}" data-task="${escapeHTML(t.name)}" aria-label="${escapeHTML(t.name)}: ${escapeHTML(s.status)}" style="left:${p.x}px;top:${p.y}px"><span class="node-name">${escapeHTML(t.name)}<span class="check">${icon}</span></span><span class="node-state">${escapeHTML(s.status)} · ${s.attempts} attempt${s.attempts === 1 ? "" : "s"}</span></button>`;
-      })
-      .join("");
+      definitions
+        .map((t) => {
+          const p = positions.get(t.name),
+            s = detail.tasks[t.name];
+          const icon =
+            s.status === "succeeded"
+              ? "✓"
+              : s.status === "failed"
+                ? "!"
+                : s.status === "cancelled"
+                  ? "×"
+                  : s.status === "running"
+                    ? "◌"
+                    : s.status === "waiting"
+                      ? "◇"
+                      : "·";
+          return `<button class="node ${escapeHTML(s.status)} ${t.name === state.task ? "selected" : ""}" data-task="${escapeHTML(t.name)}" aria-label="${escapeHTML(t.name)}: ${escapeHTML(s.status)}" style="left:${p.x}px;top:${p.y}px"><span class="node-name">${escapeHTML(t.name)}<span class="check">${icon}</span></span><span class="node-state">${escapeHTML(s.status)} · ${s.attempts} attempt${s.attempts === 1 ? "" : "s"}</span></button>`;
+        })
+        .join(""),
+  );
   if (focusedTask) {
     [...document.querySelectorAll("[data-task]")]
       .find((node) => node.dataset.task === focusedTask)
@@ -161,7 +192,7 @@ function renderGraph(detail) {
 function renderTimeline(detail) {
   const attempts = detail.attempts;
   if (!attempts.length) {
-    $("timeline-view").innerHTML = '<p class="muted">No attempts yet.</p>';
+    setHTML($("timeline-view"), '<p class="muted">No attempts yet.</p>');
     return;
   }
   const start = Math.min(...attempts.map((a) => a.started_at));
@@ -169,14 +200,16 @@ function renderTimeline(detail) {
     ...attempts.map((a) => a.finished_at || Date.now() / 1000),
   );
   const span = Math.max(0.001, end - start);
-  $("timeline-view").innerHTML =
+  setHTML(
+    $("timeline-view"),
     '<div class="small-label">WALL-CLOCK ATTEMPTS · FAILED AND INTERRUPTED WORK REMAINS VISIBLE</div>' +
-    attempts
-      .map(
-        (a) =>
-          `<div class="attempt"><span>${escapeHTML(a.task_name)} <small>#${a.number}</small></span><div class="attempt-track" title="${escapeHTML(a.status)}"><div class="attempt-bar ${escapeHTML(a.status)}" style="left:${(100 * (a.started_at - start)) / span}%;width:${(100 * ((a.finished_at || end) - a.started_at)) / span}%"></div></div><small>${duration((a.finished_at || end) - a.started_at)}<br>${escapeHTML(a.status)}</small></div>`,
-      )
-      .join("");
+      attempts
+        .map(
+          (a) =>
+            `<div class="attempt"><span>${escapeHTML(a.task_name)} <small>#${a.number}</small></span><div class="attempt-track" title="${escapeHTML(a.status)}"><div class="attempt-bar ${escapeHTML(a.status)}" style="left:${(100 * (a.started_at - start)) / span}%;width:${(100 * ((a.finished_at || end) - a.started_at)) / span}%"></div></div><small>${duration((a.finished_at || end) - a.started_at)}<br>${escapeHTML(a.status)}</small></div>`,
+        )
+        .join(""),
+  );
 }
 function renderEpochs(detail) {
   const claims = new Map(
@@ -194,8 +227,10 @@ function renderEpochs(detail) {
     .filter((epoch) => Number.isInteger(epoch) && epoch > 0)
     .sort((a, b) => a - b);
   if (!epochs.length) {
-    $("epochs-view").innerHTML =
-      '<p class="muted">No worker has claimed this run yet.</p>';
+    setHTML(
+      $("epochs-view"),
+      '<p class="muted">No worker has claimed this run yet.</p>',
+    );
     return;
   }
   const cards = epochs.map((epoch, index) => {
@@ -234,10 +269,154 @@ function renderEpochs(detail) {
       ? card
       : `<span class="epoch-arrow" aria-hidden="true">→</span>${card}`;
   });
-  $("epochs-view").innerHTML =
+  setHTML(
+    $("epochs-view"),
     '<div class="epoch-intro"><strong>Ownership handoffs</strong><p>Each claim advances the fencing epoch. Earlier workers cannot commit after a new owner takes over.</p></div>' +
-    `<div class="epoch-flow" role="list" aria-label="Worker ownership epochs">${cards.join("")}</div>` +
-    '<p class="epoch-note">Attempt colors: green committed · amber failed · coral interrupted · blue running. Claim times may be absent when the live journal has retained only recent events.</p>';
+      `<div class="epoch-flow" role="list" aria-label="Worker ownership epochs">${cards.join("")}</div>` +
+      '<p class="epoch-note">Attempt colors: green committed · amber failed · coral interrupted · blue running. Claim times may be absent when the live journal has retained only recent events.</p>',
+  );
+}
+// Run IDs are caller-chosen text. Only offer ones that every shell reads as a
+// single plain argument, so a stored ID can never change a pasted command.
+const plainArgument = (value) => /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(value);
+function nextStep(detail) {
+  const run = detail.run;
+  const id = plainArgument(run.id) ? run.id : "RUN_ID";
+  const tasks = Object.values(detail.tasks);
+  const failed = tasks.filter((task) => task.status === "failed");
+  const retry = {
+    text: "Preview which steps would run again, then retry. Completed checkpoints are kept.",
+    commands: [
+      `retrace retry MODULE:ATTRIBUTE ${id} --dry-run`,
+      `retrace retry MODULE:ATTRIBUTE ${id}`,
+    ],
+  };
+  const status = effective(run);
+  if (status === "failed")
+    return {
+      title: `${failed.length} failed step${failed.length === 1 ? "" : "s"}: fix the cause, then retry`,
+      parts: [retry],
+    };
+  if (status === "waiting") {
+    const received = new Set(detail.signals.map((signal) => signal.name));
+    const names = [
+      ...new Set(
+        run.manifest.tasks
+          .filter((task) => detail.tasks[task.name].status === "waiting")
+          .map((task) => task.wait_for)
+          .filter((name) => name && !received.has(name)),
+      ),
+    ];
+    return {
+      title: `Waiting for ${names.length === 1 ? "a signal" : `${names.length} signals`}: ${names.join(", ")}`,
+      parts: [
+        {
+          text: "Write the decision as JSON in payload.json. A signal is delivered once and cannot be changed. A worker then continues the run, or use retrace resume.",
+          commands: names.map(
+            (name) =>
+              `retrace signal ${id} ${name} --payload-file payload.json`,
+          ),
+        },
+        ...(failed.length ? [retry] : []),
+      ],
+    };
+  }
+  if (status === "paused" || status === "interrupted")
+    return {
+      title:
+        status === "paused"
+          ? "Paused before finishing"
+          : "The worker stopped responding and its lease expired",
+      parts: [
+        {
+          text: "A running worker for this workflow picks it up automatically. To continue it yourself:",
+          commands: [`retrace resume MODULE:ATTRIBUTE ${id}`],
+        },
+      ],
+    };
+  if (status === "pending" && run.ready_at > Date.now() / 1000)
+    return {
+      title: `Scheduled for ${fullTime(run.ready_at)}`,
+      parts: [
+        {
+          text: "A running worker starts it after that time.",
+          commands: ["retrace worker MODULE:ATTRIBUTE"],
+        },
+      ],
+    };
+  if (status === "pending")
+    return {
+      title: "Queued: waiting for a worker",
+      parts: [
+        {
+          text: "Start a worker if none is running for this workflow.",
+          commands: ["retrace worker MODULE:ATTRIBUTE"],
+        },
+      ],
+    };
+  return null;
+}
+function renderNextStep(detail) {
+  const step = nextStep(detail);
+  $("next-step").hidden = !step;
+  if (!step) return;
+  const commands = step.parts.flatMap((part) => part.commands);
+  const notes = [
+    commands.some((command) => command.includes("MODULE:ATTRIBUTE")) &&
+      "Replace MODULE:ATTRIBUTE with your workflow, such as examples.pipeline:workflow.",
+    commands.some((command) => command.includes("RUN_ID")) &&
+      "Replace RUN_ID with this run's ID, quoted for your shell.",
+    "If this database is not ./retrace.db, add --db PATH right after retrace.",
+  ].filter(Boolean);
+  setHTML(
+    $("next-step"),
+    `<h3>${escapeHTML(step.title)}</h3>` +
+      step.parts
+        .map(
+          (part) =>
+            `<p>${escapeHTML(part.text)}</p>` +
+            part.commands
+              .map(
+                (command) =>
+                  `<div class="command"><code>${escapeHTML(command)}</code><button type="button" class="icon-button" data-copy="${escapeHTML(command)}" aria-label="Copy command: ${escapeHTML(command)}">Copy</button></div>`,
+              )
+              .join(""),
+        )
+        .join("") +
+      `<p>${escapeHTML(notes.join(" "))}</p>`,
+  );
+}
+function renderData(detail) {
+  const received = new Map(
+    detail.signals.map((signal) => [signal.name, signal]),
+  );
+  const expected = detail.run.manifest.tasks
+    .map((task) => task.wait_for)
+    .filter(Boolean);
+  const names = [...new Set([...expected, ...received.keys()])].sort();
+  setHTML(
+    $("data-view"),
+    `<section><h3>Run input</h3><pre id="run-input">${escapeHTML(JSON.stringify(detail.run.input, null, 2))}</pre></section>` +
+      `<section><h3>Signals</h3>${
+        names
+          .map((name) => {
+            const signal = received.get(name);
+            return `<div class="signal-row"><strong>${escapeHTML(name)}</strong><span class="muted">${signal ? `Received ${escapeHTML(fullTime(signal.received_at))}` : "Not received"}</span>${signal ? `<pre>${escapeHTML(JSON.stringify(signal.payload, null, 2))}</pre>` : ""}</div>`;
+          })
+          .join("") ||
+        '<p class="muted">This workflow does not wait for any signals.</p>'
+      }</section>`,
+  );
+}
+async function copyText(button, text) {
+  const label = (button.dataset.label ||= button.textContent.trim());
+  try {
+    await navigator.clipboard.writeText(text);
+    button.textContent = "Copied";
+  } catch {
+    button.textContent = "Copy failed";
+  }
+  setTimeout(() => (button.textContent = label), 1500);
 }
 function renderTask() {
   if (!state.detail) return;
@@ -251,13 +430,16 @@ function renderTask() {
   ).length;
   $("task-meta").textContent =
     `${task.attempts} attempt${task.attempts === 1 ? "" : "s"} · ${lifetimeFailures} lifetime failure${lifetimeFailures === 1 ? "" : "s"} · ${task.failures} in current budget`;
-  $("task-output").textContent =
+  $("copy-output").disabled = !task.error && task.status !== "succeeded";
+  setText(
+    $("task-output"),
     task.error ||
-    (task.status === "succeeded"
-      ? JSON.stringify(task.output, null, 2)
-      : task.status === "waiting"
-        ? `Waiting for signal: ${state.detail.run.manifest.tasks.find((item) => item.name === task.name)?.wait_for || "unknown"}`
-        : "No committed output yet.");
+      (task.status === "succeeded"
+        ? JSON.stringify(task.output, null, 2)
+        : task.status === "waiting"
+          ? `Waiting for signal: ${state.detail.run.manifest.tasks.find((item) => item.name === task.name)?.wait_for || "unknown"}`
+          : "No committed output yet."),
+  );
 }
 function renderDetail() {
   const detail = state.detail;
@@ -276,6 +458,7 @@ function renderDetail() {
   $("run-status").textContent = effective(run);
   $("run-status").className = `badge ${effective(run)}`;
   $("run-version").textContent = `Definition v${run.version}`;
+  $("run-duration").title = `Created ${fullTime(run.created_at)}`;
   $("run-duration").textContent = duration(
     (run.status === "running" ? Date.now() / 1000 : run.updated_at) -
       run.created_at,
@@ -290,6 +473,8 @@ function renderDetail() {
   renderGraph(detail);
   renderTimeline(detail);
   renderEpochs(detail);
+  renderNextStep(detail);
+  renderData(detail);
   renderTask();
 }
 function syncOptions(id, choices) {
@@ -353,7 +538,8 @@ function renderEvents() {
   $("event-count").textContent =
     `${filtered.length} / ${state.events.length} shown`;
   $("export-events").disabled = filtered.length === 0;
-  list.innerHTML =
+  setHTML(
+    list,
     filtered
       .slice()
       .reverse()
@@ -364,9 +550,10 @@ function renderEvents() {
         const details = Object.keys(payload).length
           ? `<details data-event="${e.id}" ${open.has(String(e.id)) ? "open" : ""}><summary>Payload</summary><pre>${escapeHTML(JSON.stringify(payload, null, 2))}</pre></details>`
           : "";
-        return `<div class="event" data-event-id="${e.id}"><time>${clock(e.at)}</time><div><strong>${escapeHTML(e.kind)}</strong><small>${escapeHTML(e.task_name || "run")}${e.payload.error ? ` · ${escapeHTML(e.payload.error)}` : ""}</small>${details}</div></div>`;
+        return `<div class="event" data-event-id="${e.id}"><time title="${escapeHTML(fullTime(e.at))}">${clock(e.at)}</time><div><strong>${escapeHTML(e.kind)}</strong><small>${escapeHTML(e.task_name || "run")}${e.payload.error ? ` · ${escapeHTML(e.payload.error)}` : ""}</small>${details}</div></div>`;
       })
-      .join("") || '<p class="no-results">No events match these filters.</p>';
+      .join("") || '<p class="no-results">No events match these filters.</p>',
+  );
   list.scrollTop =
     key === state.eventRenderKey && oldTop > 4
       ? Math.max(0, oldTop + list.scrollHeight - oldHeight)
@@ -405,14 +592,18 @@ async function refresh() {
       renderDetail();
       renderEvents();
     }
-    $("connection").innerHTML =
-      '<span class="dot"></span>Live · polling every second';
+    setHTML(
+      $("connection"),
+      '<span class="dot"></span>Live · polling every second',
+    );
     $("connection").className = "connection";
   } catch (error) {
-    $("connection").textContent =
+    setHTML(
+      $("connection"),
       error.status === 404
         ? "Run not found · select another run"
-        : "Connection lost · retrying";
+        : "Connection lost · retrying",
+    );
     $("connection").className = "connection offline";
   } finally {
     state.busy = false;
@@ -449,8 +640,11 @@ document.querySelectorAll("[data-filter]").forEach((button) =>
 );
 $("run-list").addEventListener("click", (event) => {
   const card = event.target.closest("[data-run]");
-  if (!card || card.dataset.run === state.selected) return;
-  state.selected = card.dataset.run;
+  if (card) selectRun(card.dataset.run);
+});
+function selectRun(id) {
+  if (id === state.selected) return;
+  state.selected = id;
   state.task = null;
   writeLocation();
   state.events = [];
@@ -460,7 +654,64 @@ $("run-list").addEventListener("click", (event) => {
   $("run-detail").hidden = true;
   renderRuns();
   refresh();
+}
+document.addEventListener("keydown", (event) => {
+  if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing)
+    return;
+  if (event.target.closest("input, select, textarea")) {
+    if (event.key === "Escape") event.target.blur();
+    return;
+  }
+  if (event.key === "/") {
+    event.preventDefault();
+    $("search").focus();
+  } else if (event.key === "j" || event.key === "k") {
+    const cards = [...$("run-list").querySelectorAll("[data-run]")];
+    if (!cards.length) return;
+    const current = cards.findIndex(
+      (card) => card.dataset.run === state.selected,
+    );
+    const next =
+      current < 0
+        ? 0
+        : Math.max(
+            0,
+            Math.min(cards.length - 1, current + (event.key === "j" ? 1 : -1)),
+          );
+    const id = cards[next].dataset.run;
+    selectRun(id);
+    [...$("run-list").querySelectorAll("[data-run]")]
+      .find((card) => card.dataset.run === id)
+      ?.scrollIntoView({ block: "nearest" });
+  }
 });
+$("next-step").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-copy]");
+  if (button) copyText(button, button.dataset.copy);
+});
+$("copy-output").addEventListener("click", () =>
+  copyText($("copy-output"), $("task-output").textContent),
+);
+const systemDark = matchMedia("(prefers-color-scheme: dark)");
+const currentTheme = () =>
+  document.documentElement.dataset.theme ||
+  (systemDark.matches ? "dark" : "light");
+function labelTheme() {
+  $("theme-toggle").textContent =
+    currentTheme() === "dark" ? "Light theme" : "Dark theme";
+}
+$("theme-toggle").addEventListener("click", () => {
+  const next = currentTheme() === "dark" ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  try {
+    localStorage.setItem("retrace-inspector-theme", next);
+  } catch {
+    // Storage can be disabled; the choice still applies to this page.
+  }
+  labelTheme();
+});
+systemDark.addEventListener("change", labelTheme);
+labelTheme();
 $("graph").addEventListener("click", (event) => {
   const node = event.target.closest("[data-task]");
   if (!node) return;
@@ -505,7 +756,7 @@ document.querySelectorAll("[data-view]").forEach((button) =>
     document
       .querySelectorAll("[data-view]")
       .forEach((b) => b.setAttribute("aria-selected", String(b === button)));
-    for (const view of ["graph", "timeline", "epochs"])
+    for (const view of VIEWS)
       $(`${view}-view`).hidden = button.dataset.view !== view;
     writeLocation();
   }),
@@ -548,7 +799,7 @@ function writeLocation(replace = false) {
   if (!state.selected) return;
   const params = new URLSearchParams({ run: state.selected });
   if (state.task) params.set("task", state.task);
-  const view = ["timeline", "epochs"].find((name) => !$(`${name}-view`).hidden);
+  const view = VIEWS.slice(1).find((name) => !$(`${name}-view`).hidden);
   if (view) params.set("view", view);
   const hash = `#${params}`;
   if (location.hash !== hash)
@@ -564,11 +815,10 @@ function readLocation() {
   state.cursor = 0;
   clearEventFilters();
   $("run-detail").hidden = true;
-  const view = ["timeline", "epochs"].includes(params.get("view"))
+  const view = VIEWS.includes(params.get("view"))
     ? params.get("view")
     : "graph";
-  for (const name of ["graph", "timeline", "epochs"])
-    $(`${name}-view`).hidden = view !== name;
+  for (const name of VIEWS) $(`${name}-view`).hidden = view !== name;
   document
     .querySelectorAll("[data-view]")
     .forEach((button) =>

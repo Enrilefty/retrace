@@ -6,6 +6,7 @@
     <title>Retrace — Execution inspector</title>
     <link rel="icon" href="/mark.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/style.css" />
+    <script src="/theme.js"></script>
     <script src="/app.js" defer></script>
   </head>
   <body>
@@ -37,8 +38,12 @@
         <span
           >Observability <span class="slash">/</span>
           <strong>Workflow runs</strong></span
-        ><span class="connection" id="connection" role="status"
-          ><span class="dot"></span> Live · polling every second</span
+        ><span class="topbar-actions"
+          ><span class="connection" id="connection" role="status"
+            ><span class="dot"></span> Live · polling every second</span
+          ><button id="theme-toggle" type="button" class="icon-button">
+            Dark theme
+          </button></span
         >
       </header>
       <section class="page-heading">
@@ -64,7 +69,7 @@
         </div>
         <div>
           <span>NEEDS ATTENTION</span><strong id="stat-attention">0</strong
-          ><small>Failed, paused, or interrupted</small>
+          ><small>Failed, waiting, paused, or interrupted</small>
         </div>
       </section>
       <section class="health-panel panel" aria-labelledby="health-title">
@@ -153,6 +158,9 @@
               aria-label="Search runs"
               placeholder="Find a workflow or run…"
           /></label>
+          <p class="keyboard-hint muted">
+            <kbd>/</kbd> search · <kbd>j</kbd> <kbd>k</kbd> next or previous run
+          </p>
           <div class="filters" role="group" aria-label="Filter executions">
             <button class="selected" data-filter="all">All</button
             ><button data-filter="succeeded">Succeeded</button
@@ -210,6 +218,12 @@
               ><span id="run-epoch"></span
               ><span class="readonly">◉ Read-only inspector</span>
             </div>
+            <section
+              id="next-step"
+              class="next-step"
+              aria-label="Suggested next step"
+              hidden
+            ></section>
             <div class="view-tabs" role="tablist" aria-label="Execution view">
               <button
                 role="tab"
@@ -232,6 +246,13 @@
                 data-view="epochs"
               >
                 Worker epochs</button
+              ><button
+                role="tab"
+                aria-selected="false"
+                id="tab-data"
+                data-view="data"
+              >
+                Input &amp; signals</button
               ><span id="checkpoint-count"></span>
             </div>
             <div id="graph-view" role="tabpanel" aria-labelledby="tab-graph">
@@ -268,6 +289,12 @@
               aria-labelledby="tab-epochs"
               hidden
             ></div>
+            <div
+              id="data-view"
+              role="tabpanel"
+              aria-labelledby="tab-data"
+              hidden
+            ></div>
             <div class="bottom-grid">
               <section class="task-inspector">
                 <div class="panel-heading">
@@ -275,9 +302,14 @@
                   <span id="task-badge" class="badge"></span>
                 </div>
                 <div id="task-meta" class="muted"></div>
-                <button id="filter-step" class="text-button">
-                  Show this step's events ↗
-                </button>
+                <div class="task-actions">
+                  <button id="filter-step" class="text-button">
+                    Show this step's events ↗
+                  </button>
+                  <button id="copy-output" type="button" class="text-button">
+                    Copy output
+                  </button>
+                </div>
                 <pre id="task-output">Select a step in the graph.</pre>
               </section>
               <section class="event-panel">
