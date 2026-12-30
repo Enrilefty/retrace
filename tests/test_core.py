@@ -137,9 +137,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
             return original(run_id)
 
         self.store.tasks = counting
-        workflow = Workflow(
-            "backoff", (Task("flaky", flaky, retry=RetryPolicy(3, 0.8, 0.8)),)
-        )
+        workflow = Workflow("backoff", (Task("flaky", flaky, retry=RetryPolicy(3, 0.8, 0.8)),))
         result = await self.engine.run(workflow, {"n": 1})
         self.assertEqual(result.status, "succeeded")
         # Each attempt sees a fresh copy of the input, not the mutation.
@@ -430,15 +428,13 @@ class WorkflowTests(unittest.TestCase):
         self.addCleanup(store.close)
         with store.transaction():
             kept = store.create(workflow)
-            with self.assertRaises(RuntimeError):
-                with store.transaction():
-                    store.create(workflow, run_id="inner-rolled-back")
-                    raise RuntimeError("boom")
-        self.assertEqual([run["id"] for run in store.runs()], [kept])
-        with self.assertRaises(RuntimeError):
-            with store.transaction():
-                store.create(workflow, run_id="outer-rolled-back")
+            with self.assertRaises(RuntimeError), store.transaction():
+                store.create(workflow, run_id="inner-rolled-back")
                 raise RuntimeError("boom")
+        self.assertEqual([run["id"] for run in store.runs()], [kept])
+        with self.assertRaises(RuntimeError), store.transaction():
+            store.create(workflow, run_id="outer-rolled-back")
+            raise RuntimeError("boom")
         self.assertEqual([run["id"] for run in store.runs()], [kept])
         self.assertFalse(store.db.in_transaction)
 

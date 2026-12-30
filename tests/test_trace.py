@@ -59,7 +59,12 @@ class TraceTests(unittest.TestCase):
             store.db.execute("INSERT INTO tasks(run_id,name) VALUES(?,'ghost')", (run_id,))
             store.db.execute(
                 "INSERT INTO attempts VALUES(?,?,1,1,'succeeded',?,?,NULL)",
-                (run_id, "ghost", store.run(run_id)["created_at"], store.run(run_id)["created_at"] + 1),
+                (
+                    run_id,
+                    "ghost",
+                    store.run(run_id)["created_at"],
+                    store.run(run_id)["created_at"] + 1,
+                ),
             )
             trace = export_trace(store, run_id)
             spans = [e for e in trace["traceEvents"] if e["ph"] in ("X", "I")]

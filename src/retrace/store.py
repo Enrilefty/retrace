@@ -864,8 +864,10 @@ class Store:
                 if excluded:
                     query += f" AND id NOT IN ({','.join('?' for _ in excluded)})"
                     parameters.extend(excluded)
+                # Run IDs are random, so they cannot break ties between runs
+                # created within one clock tick; insertion order can.
                 row = self.db.execute(
-                    query + " ORDER BY created_at,id LIMIT 1", parameters
+                    query + " ORDER BY created_at,rowid LIMIT 1", parameters
                 ).fetchone()
                 if row is not None:
                     candidates.append(

@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 from retrace import QueueFull, Store, Task, Worker, Workflow
 from retrace.cli import main
@@ -24,6 +25,16 @@ class QueueTests(unittest.TestCase):
 
     def tearDown(self):
         self.directory.cleanup()
+
+    def test_fifo_holds_for_runs_created_in_the_same_clock_tick(self):
+        with Store(self.path) as store:
+            # Descending IDs: ordering ties by ID would dispatch these backwards.
+            submitted = [f"run-{number}" for number in range(9, 0, -1)]
+            with patch("retrace.store.time.time", return_value=1_700_000_000.0):
+                for run_id in submitted:
+                    store.create(self.a, run_id=run_id)
+            claimed = [store.claim_next_any((self.a,), 120)[1].run_id for _ in submitted]
+            self.assertEqual(claimed, submitted)
 
     def test_round_robin_is_durable_across_store_connections(self):
         with Store(self.path) as first, Store(self.path) as second:
@@ -142,8 +153,15 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(
                 main(
                     [
-                        "--db", str(self.path), "queue", "--configure", spec,
-                        "--max-active", "2", "--max-queued", "3",
+                        "--db",
+                        str(self.path),
+                        "queue",
+                        "--configure",
+                        spec,
+                        "--max-active",
+                        "2",
+                        "--max-queued",
+                        "3",
                     ]
                 ),
                 0,
@@ -151,7 +169,11 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(
                 main(
                     [
-                        "--db", str(self.path), "queue", "--configure", spec,
+                        "--db",
+                        str(self.path),
+                        "queue",
+                        "--configure",
+                        spec,
                         "--clear-max-active",
                     ]
                 ),
@@ -164,19 +186,27 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(
                 main(
                     [
-                        "--db", str(self.path), "queue", "--configure", spec,
-                        "--max-queued", "5", "--clear-max-queued",
+                        "--db",
+                        str(self.path),
+                        "queue",
+                        "--configure",
+                        spec,
+                        "--max-queued",
+                        "5",
+                        "--clear-max-queued",
                     ]
                 ),
                 2,
             )
-            self.assertEqual(
-                main(["--db", str(self.path), "queue", "--clear-max-queued"]), 2
-            )
+            self.assertEqual(main(["--db", str(self.path), "queue", "--clear-max-queued"]), 2)
             self.assertEqual(
                 main(
                     [
-                        "--db", str(self.path), "queue", "--configure", spec,
+                        "--db",
+                        str(self.path),
+                        "queue",
+                        "--configure",
+                        spec,
                         "--clear-max-queued",
                     ]
                 ),
