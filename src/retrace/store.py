@@ -153,6 +153,17 @@ class Store:
             self.db = sqlite3.connect(self.path, isolation_level=None, timeout=5)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
+        if readonly:
+            # These columns predate all migrations. Other applications also use
+            # user_version and may even have a table named runs.
+            try:
+                columns = {row["name"] for row in self.db.execute("PRAGMA table_info(runs)")}
+            except sqlite3.DatabaseError as exc:
+                if exc.sqlite_errorcode != sqlite3.SQLITE_NOTADB:
+                    raise
+                raise ValueError(f"not a Retrace database: {self.path}") from exc
+            if not {"id", "fingerprint", "manifest", "epoch", "lease_until"} <= columns:
+                raise ValueError(f"not a Retrace database: {self.path}")
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
         if version not in (0, 1, 2, 3, 4):
             self.db.close()
