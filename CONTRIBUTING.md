@@ -36,6 +36,9 @@ The browser suite creates a temporary database with real workflows and starts it
 server. It checks the retry timeline, search, failure states, HTML escaping, mobile overflow,
 connection recovery, and keyboard focus during polling. No production database is used.
 
+When the inspector's appearance changes, refresh the README and website images by following the
+steps at the top of `scripts/capture_readme_screenshots.mjs`.
+
 ## Before changing execution semantics
 
 Read [the architecture](docs/architecture.md). Describe the concrete failure or workflow that

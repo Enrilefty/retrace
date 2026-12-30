@@ -20,12 +20,15 @@ from retrace.trace import export_trace
 _ASSETS = {
     "/": ("index.html", "text/html"),
     "/app.js": ("app.js", "text/javascript"),
+    "/theme.js": ("theme.js", "text/javascript"),
     "/style.css": ("style.css", "text/css"),
     "/mark.svg": ("mark.svg", "image/svg+xml"),
 }
 
 
 def make_server(db_path: str | Path, port: int = 7760) -> ThreadingHTTPServer:
+    if type(port) is not int or not 0 <= port <= 65535:
+        raise ValueError("port must be an integer between 0 and 65535")
     path = Path(db_path).resolve()
     if not path.is_file():
         raise FileNotFoundError(f"database not found: {path}; run a workflow first")
@@ -34,7 +37,13 @@ def make_server(db_path: str | Path, port: int = 7760) -> ThreadingHTTPServer:
         def log_message(self, *_: object) -> None:
             pass
 
-        def send_body(self, status: int, body: bytes, content_type: str) -> None:
+        def send_body(
+            self,
+            status: int,
+            body: bytes,
+            content_type: str,
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
             self.send_response(status)
             self.send_header("Content-Type", f"{content_type}; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -46,11 +55,33 @@ def make_server(db_path: str | Path, port: int = 7760) -> ThreadingHTTPServer:
                 "default-src 'self'; script-src 'self'; "
                 "style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
             )
+            for name, value in (extra_headers or {}).items():
+                self.send_header(name, value)
             self.end_headers()
-            self.wfile.write(body)
+            if self.command != "HEAD":
+                self.wfile.write(body)
 
-        def send_json(self, status: int, data: object) -> None:
-            self.send_body(status, json.dumps(data, allow_nan=False).encode(), "application/json")
+        def send_json(
+            self, status: int, data: object, extra_headers: dict[str, str] | None = None
+        ) -> None:
+            self.send_body(
+                status,
+                json.dumps(data, allow_nan=False).encode(),
+                "application/json",
+                extra_headers,
+            )
+
+        def do_HEAD(self) -> None:
+            self.do_GET()
+
+        def _method_not_allowed(self) -> None:
+            self.send_json(405, {"error": "read-only inspector"}, {"Allow": "GET, HEAD"})
+
+        do_POST = _method_not_allowed
+        do_PUT = _method_not_allowed
+        do_PATCH = _method_not_allowed
+        do_DELETE = _method_not_allowed
+        do_OPTIONS = _method_not_allowed
 
         def do_GET(self) -> None:
             port = self.server.server_address[1]

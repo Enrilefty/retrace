@@ -6,6 +6,7 @@
     <title>Retrace — Execution inspector</title>
     <link rel="icon" href="/mark.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/style.css" />
+    <script src="/theme.js"></script>
     <script src="/app.js" defer></script>
   </head>
   <body>
@@ -37,8 +38,12 @@
         <span
           >Observability <span class="slash">/</span>
           <strong>Workflow runs</strong></span
-        ><span class="connection" id="connection" role="status"
-          ><span class="dot"></span> Live · polling every second</span
+        ><span class="topbar-actions"
+          ><span class="connection" id="connection" role="status"
+            ><span class="dot"></span> Live · polling every second</span
+          ><button id="theme-toggle" type="button" class="icon-button">
+            Dark theme
+          </button></span
         >
       </header>
       <section class="page-heading">
@@ -64,7 +69,209 @@
         </div>
         <div>
           <span>NEEDS ATTENTION</span><strong id="stat-attention">0</strong
-          ><small>Failed, paused, or interrupted</small>
+          ><small>Failed, waiting, paused, or interrupted</small>
+        </div>
+      </section>
+      <section class="execution-layout">
+        <aside class="runs-panel panel">
+          <div class="panel-heading">
+            <h2>Executions</h2>
+            <span class="muted">Recent</span>
+          </div>
+          <label class="search"
+            ><span>⌕</span
+            ><input
+              id="search"
+              aria-label="Search runs"
+              placeholder="Find a workflow or run…"
+          /></label>
+          <p class="keyboard-hint muted">
+            <kbd>/</kbd> search · <kbd>j</kbd> <kbd>k</kbd> next or previous run
+          </p>
+          <div class="filters" role="group" aria-label="Filter executions">
+            <button class="selected" data-filter="all">All</button
+            ><button data-filter="succeeded">Succeeded</button
+            ><button data-filter="attention">Attention</button>
+          </div>
+          <div id="run-list" class="run-list"></div>
+          <div class="history-controls">
+            <p
+              id="history-summary"
+              class="muted"
+              role="status"
+              aria-live="polite"
+            ></p>
+            <div>
+              <button id="load-runs" type="button">Show 100 more</button>
+              <button id="reset-runs" type="button" hidden>Latest 100</button>
+            </div>
+          </div>
+        </aside>
+        <div class="run-workspace panel">
+          <div id="empty" class="empty">
+            <span class="empty-icon">↳</span>
+            <h2>Your next run starts here.</h2>
+            <p>
+              Run <code>retrace demo</code> in another terminal.<br />Its graph
+              and checkpoints will appear automatically.
+            </p>
+          </div>
+          <div id="run-detail" hidden>
+            <div class="detail-heading">
+              <div>
+                <div class="small-label" id="run-id"></div>
+                <h2 id="workflow-name"></h2>
+              </div>
+              <div class="run-actions">
+                <a
+                  id="permalink"
+                  href="#"
+                  title="Copy this link to reopen the run and selected step"
+                  >Permalink</a
+                >
+                <a
+                  id="download-report"
+                  download="retrace.report.json"
+                  title="Run diagnostics without inputs, outputs, signal payloads, or error messages"
+                  >Download report</a
+                >
+                <a id="download-trace" download="retrace.trace.json"
+                  >Download trace</a
+                ><span id="run-status" class="badge"></span>
+              </div>
+            </div>
+            <div class="detail-meta">
+              <span id="run-version"></span><span id="run-duration"></span
+              ><span id="run-epoch"></span
+              ><span class="readonly">◉ Read-only inspector</span>
+            </div>
+            <section
+              id="next-step"
+              class="next-step"
+              aria-label="Suggested next step"
+              hidden
+            ></section>
+            <div class="view-tabs" role="tablist" aria-label="Execution view">
+              <button
+                role="tab"
+                aria-selected="true"
+                id="tab-graph"
+                data-view="graph"
+              >
+                Dependency graph</button
+              ><button
+                role="tab"
+                aria-selected="false"
+                id="tab-timeline"
+                data-view="timeline"
+              >
+                Attempt timeline</button
+              ><button
+                role="tab"
+                aria-selected="false"
+                id="tab-epochs"
+                data-view="epochs"
+              >
+                Worker epochs</button
+              ><button
+                role="tab"
+                aria-selected="false"
+                id="tab-data"
+                data-view="data"
+              >
+                Input &amp; signals</button
+              ><span id="checkpoint-count"></span>
+            </div>
+            <div id="graph-view" role="tabpanel" aria-labelledby="tab-graph">
+              <div class="graph-controls" aria-label="Graph controls">
+                <button id="zoom-out" aria-label="Zoom out">−</button>
+                <output id="zoom-level" aria-live="polite">100%</output>
+                <button id="zoom-in" aria-label="Zoom in">+</button>
+                <button id="zoom-fit">Fit graph</button>
+                <button id="zoom-reset">Reset zoom</button>
+              </div>
+              <div class="graph-scroll">
+                <div id="graph-stage"><div id="graph" class="graph"></div></div>
+              </div>
+              <div class="graph-legend">
+                <span><i class="legend-dot succeeded"></i>Committed</span
+                ><span><i class="legend-dot running"></i>Running</span
+                ><span><i class="legend-dot retrying"></i>Retrying</span
+                ><span><i class="legend-dot waiting"></i>Waiting</span
+                ><span><i class="legend-dot pending"></i>Pending</span
+                ><span class="graph-tip"
+                  >Select a step to inspect its output ↗</span
+                >
+              </div>
+            </div>
+            <div
+              id="timeline-view"
+              role="tabpanel"
+              aria-labelledby="tab-timeline"
+              hidden
+            ></div>
+            <div
+              id="epochs-view"
+              role="tabpanel"
+              aria-labelledby="tab-epochs"
+              hidden
+            ></div>
+            <div
+              id="data-view"
+              role="tabpanel"
+              aria-labelledby="tab-data"
+              hidden
+            ></div>
+            <div class="bottom-grid">
+              <section class="task-inspector">
+                <div class="panel-heading">
+                  <h3 id="task-title">Checkpoint detail</h3>
+                  <span id="task-badge" class="badge"></span>
+                </div>
+                <div id="task-meta" class="muted"></div>
+                <div class="task-actions">
+                  <button id="filter-step" class="text-button">
+                    Show this step's events ↗
+                  </button>
+                  <button id="copy-output" type="button" class="text-button">
+                    Copy output
+                  </button>
+                </div>
+                <pre id="task-output">Select a step in the graph.</pre>
+              </section>
+              <section class="event-panel">
+                <div class="panel-heading">
+                  <h3>Event journal</h3>
+                  <span class="muted" id="event-count">0 events</span>
+                </div>
+                <div class="event-filters">
+                  <select id="event-task" aria-label="Filter events by task">
+                    <option value="">All tasks</option>
+                  </select>
+                  <select id="event-kind" aria-label="Filter events by kind">
+                    <option value="">All kinds</option>
+                  </select>
+                  <input
+                    id="event-query"
+                    aria-label="Search event payloads"
+                    placeholder="Search journal and payloads…"
+                  />
+                </div>
+                <div class="event-actions">
+                  <button id="clear-events" class="text-button">
+                    Clear filters
+                  </button>
+                  <button id="export-events" class="text-button">
+                    Export shown · JSONL ↓
+                  </button>
+                </div>
+                <div id="event-list"></div>
+                <p id="event-retention" class="event-retention">
+                  Latest 1,000 events retained in this view.
+                </p>
+              </section>
+            </div>
+          </div>
         </div>
       </section>
       <section class="health-panel panel" aria-labelledby="health-title">
@@ -139,181 +346,6 @@
           active slots. Recoverable runs have expired leases; workers reclaim
           them automatically. Limits apply per definition.
         </p>
-      </section>
-      <section class="execution-layout">
-        <aside class="runs-panel panel">
-          <div class="panel-heading">
-            <h2>Executions</h2>
-            <span class="muted">Recent</span>
-          </div>
-          <label class="search"
-            ><span>⌕</span
-            ><input
-              id="search"
-              aria-label="Search runs"
-              placeholder="Find a workflow or run…"
-          /></label>
-          <div class="filters" role="group" aria-label="Filter executions">
-            <button class="selected" data-filter="all">All</button
-            ><button data-filter="succeeded">Succeeded</button
-            ><button data-filter="attention">Attention</button>
-          </div>
-          <div id="run-list" class="run-list"></div>
-          <div class="history-controls">
-            <p
-              id="history-summary"
-              class="muted"
-              role="status"
-              aria-live="polite"
-            ></p>
-            <div>
-              <button id="load-runs" type="button">Show 100 more</button>
-              <button id="reset-runs" type="button" hidden>Latest 100</button>
-            </div>
-          </div>
-        </aside>
-        <div class="run-workspace panel">
-          <div id="empty" class="empty">
-            <span class="empty-icon">↳</span>
-            <h2>Your next run starts here.</h2>
-            <p>
-              Run <code>retrace demo</code> in another terminal.<br />Its graph
-              and checkpoints will appear automatically.
-            </p>
-          </div>
-          <div id="run-detail" hidden>
-            <div class="detail-heading">
-              <div>
-                <div class="small-label" id="run-id"></div>
-                <h2 id="workflow-name"></h2>
-              </div>
-              <div class="run-actions">
-                <a
-                  id="permalink"
-                  href="#"
-                  title="Copy this link to reopen the run and selected step"
-                  >Permalink</a
-                >
-                <a
-                  id="download-report"
-                  download="retrace.report.json"
-                  title="Run diagnostics without inputs, outputs, signal payloads, or error messages"
-                  >Download report</a
-                >
-                <a id="download-trace" download="retrace.trace.json"
-                  >Download trace</a
-                ><span id="run-status" class="badge"></span>
-              </div>
-            </div>
-            <div class="detail-meta">
-              <span id="run-version"></span><span id="run-duration"></span
-              ><span id="run-epoch"></span
-              ><span class="readonly">◉ Read-only inspector</span>
-            </div>
-            <div class="view-tabs" role="tablist" aria-label="Execution view">
-              <button
-                role="tab"
-                aria-selected="true"
-                id="tab-graph"
-                data-view="graph"
-              >
-                Dependency graph</button
-              ><button
-                role="tab"
-                aria-selected="false"
-                id="tab-timeline"
-                data-view="timeline"
-              >
-                Attempt timeline</button
-              ><button
-                role="tab"
-                aria-selected="false"
-                id="tab-epochs"
-                data-view="epochs"
-              >
-                Worker epochs</button
-              ><span id="checkpoint-count"></span>
-            </div>
-            <div id="graph-view" role="tabpanel" aria-labelledby="tab-graph">
-              <div class="graph-controls" aria-label="Graph controls">
-                <button id="zoom-out" aria-label="Zoom out">−</button>
-                <output id="zoom-level" aria-live="polite">100%</output>
-                <button id="zoom-in" aria-label="Zoom in">+</button>
-                <button id="zoom-fit">Fit graph</button>
-                <button id="zoom-reset">Reset zoom</button>
-              </div>
-              <div class="graph-scroll">
-                <div id="graph-stage"><div id="graph" class="graph"></div></div>
-              </div>
-              <div class="graph-legend">
-                <span><i class="legend-dot succeeded"></i>Committed</span
-                ><span><i class="legend-dot running"></i>Running</span
-                ><span><i class="legend-dot retrying"></i>Retrying</span
-                ><span><i class="legend-dot waiting"></i>Waiting</span
-                ><span><i class="legend-dot pending"></i>Pending</span
-                ><span class="graph-tip"
-                  >Select a step to inspect its output ↗</span
-                >
-              </div>
-            </div>
-            <div
-              id="timeline-view"
-              role="tabpanel"
-              aria-labelledby="tab-timeline"
-              hidden
-            ></div>
-            <div
-              id="epochs-view"
-              role="tabpanel"
-              aria-labelledby="tab-epochs"
-              hidden
-            ></div>
-            <div class="bottom-grid">
-              <section class="task-inspector">
-                <div class="panel-heading">
-                  <h3 id="task-title">Checkpoint detail</h3>
-                  <span id="task-badge" class="badge"></span>
-                </div>
-                <div id="task-meta" class="muted"></div>
-                <button id="filter-step" class="text-button">
-                  Show this step's events ↗
-                </button>
-                <pre id="task-output">Select a step in the graph.</pre>
-              </section>
-              <section class="event-panel">
-                <div class="panel-heading">
-                  <h3>Event journal</h3>
-                  <span class="muted" id="event-count">0 events</span>
-                </div>
-                <div class="event-filters">
-                  <select id="event-task" aria-label="Filter events by task">
-                    <option value="">All tasks</option>
-                  </select>
-                  <select id="event-kind" aria-label="Filter events by kind">
-                    <option value="">All kinds</option>
-                  </select>
-                  <input
-                    id="event-query"
-                    aria-label="Search event payloads"
-                    placeholder="Search journal and payloads…"
-                  />
-                </div>
-                <div class="event-actions">
-                  <button id="clear-events" class="text-button">
-                    Clear filters
-                  </button>
-                  <button id="export-events" class="text-button">
-                    Export shown · JSONL ↓
-                  </button>
-                </div>
-                <div id="event-list"></div>
-                <p id="event-retention" class="event-retention">
-                  Latest 1,000 events retained in this view.
-                </p>
-              </section>
-            </div>
-          </div>
-        </div>
       </section>
       <footer>
         RETRACE <span>Local-first orchestration. Inspectable by design.</span
