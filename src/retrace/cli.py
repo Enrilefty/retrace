@@ -13,6 +13,7 @@ import sqlite3
 import sys
 import time
 from dataclasses import asdict
+from graphlib import TopologicalSorter
 from pathlib import Path
 
 from retrace import (
@@ -82,28 +83,63 @@ def _elapsed(seconds: float) -> str:
     return f"{hours}h {minutes}m" if hours else f"{minutes}m {seconds}s"
 
 
+def _table(rows: list[tuple[str, ...]]) -> str:
+    widths = [max(map(len, column)) for column in zip(*rows, strict=True)]
+    return "\n".join(
+        "  ".join(cell.ljust(width) for cell, width in zip(row, widths, strict=True)).rstrip()
+        for row in rows
+    )
+
+
+def _status(run: dict, now: float) -> str:
+    expired = run["status"] == "running" and run["lease_until"] < now
+    return "running (lease expired)" if expired else run["status"]
+
+
+def _run_table(run: dict, tasks: dict[str, dict], attempts: list[dict], now: float) -> str:
+    """Summarize one run's steps in dependency order, without inputs or outputs."""
+    end = now if run["status"] == "running" else run["updated_at"]
+    heading = (
+        f"{json.dumps(run['id'])[1:-1]}\n{run['name']} v{json.dumps(run['version'])[1:-1]}"
+        f" - {_status(run, now)} - {_elapsed(end - run['created_at'])}"
+    )
+    gates = {task["name"]: task.get("wait_for") for task in run["manifest"]["tasks"]}
+    graph = {task["name"]: task["needs"] for task in run["manifest"]["tasks"]}
+    latest = {attempt["task_name"]: attempt for attempt in attempts}
+    rows = [("STEP", "STATUS", "ATTEMPTS", "LAST ATTEMPT", "DETAIL")]
+    for name in TopologicalSorter(graph).static_order():
+        task, attempt = tasks[name], latest.get(name)
+        detail = ""
+        if task["error"]:
+            # Errors are arbitrary text: keep one printable, bounded line.
+            detail = json.dumps(task["error"])[1:-1]
+            detail = detail if len(detail) <= 100 else detail[:97] + "..."
+        elif task["status"] == "waiting":
+            detail = f"waiting for signal {gates[name]}"
+        took = "-"
+        if attempt is not None:
+            took = _elapsed((attempt["finished_at"] or now) - attempt["started_at"])
+        rows.append((name, task["status"], str(task["attempts"]), took, detail))
+    return f"{heading}\n\n{_table(rows)}"
+
+
 def _runs_table(runs: list[dict], now: float) -> str:
     """Align run summaries for a terminal; JSON stays the format for scripts."""
     rows = [("RUN ID", "WORKFLOW", "STATUS", "CREATED", "ELAPSED")]
     for run in runs:
         running = run["status"] == "running"
-        expired = running and run["lease_until"] < now
         rows.append(
             (
                 # Caller-chosen run IDs may hold control characters or text the
                 # terminal cannot encode; JSON escaping makes both safe to print.
                 json.dumps(run["id"])[1:-1],
                 run["name"],
-                "running (lease expired)" if expired else run["status"],
+                _status(run, now),
                 time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(run["created_at"])),
                 _elapsed((now if running else run["updated_at"]) - run["created_at"]),
             )
         )
-    widths = [max(map(len, column)) for column in zip(*rows, strict=True)]
-    return "\n".join(
-        "  ".join(cell.ljust(width) for cell, width in zip(row, widths, strict=True)).rstrip()
-        for row in rows
-    )
+    return _table(rows)
 
 
 def _print_events(store: Store, run_id: str, cursor: int, follow: bool, interval: float) -> None:
@@ -221,8 +257,17 @@ def parser() -> argparse.ArgumentParser:
     runs.add_argument(
         "--format", choices=("json", "table"), default="json", help="output format (default: json)"
     )
-    inspect = commands.add_parser("inspect", help="show run checkpoints and attempts as JSON")
+    inspect = commands.add_parser("inspect", help="show run checkpoints and attempts")
     inspect.add_argument("run_id")
+    inspect.add_argument(
+        "--format",
+        choices=("json", "table"),
+        default="json",
+        help="full JSON, or a table of steps without payloads (default: json)",
+    )
+    graph = commands.add_parser("graph", help="print a workflow or run as a Mermaid flowchart")
+    graph.add_argument("workflow", nargs="?", help="MODULE:ATTRIBUTE; omit when using --run")
+    graph.add_argument("--run", metavar="RUN_ID", help="draw a recorded run with step statuses")
     events = commands.add_parser(
         "events", help="export the event journal as newline-delimited JSON"
     )
@@ -273,9 +318,27 @@ def main(argv: list[str] | None = None) -> int:
 
             serve(args.db, args.port)
             return 0
+        if args.command == "graph":
+            if (args.workflow is None) == (args.run is None):
+                raise ValueError("graph needs either MODULE:ATTRIBUTE or --run RUN_ID")
+            if args.run is None:
+                from retrace.graph import mermaid
+
+                print(mermaid(load_workflow(args.workflow).manifest))
+                return 0
         readonly = (
             args.command
-            in ("runs", "inspect", "events", "trace", "report", "backup", "health", "metrics")
+            in (
+                "runs",
+                "inspect",
+                "events",
+                "trace",
+                "report",
+                "graph",
+                "backup",
+                "health",
+                "metrics",
+            )
             or (args.command == "queue" and args.configure is None)
             or (args.command == "retry" and args.dry_run)
             or (args.command == "prune" and not args.apply)
@@ -325,7 +388,7 @@ def main(argv: list[str] | None = None) -> int:
                         metrics["checks"]["status"]
                     ]
                 print(json.dumps(metrics, indent=2))
-            elif args.command == "inspect":
+            elif args.command == "inspect" and args.format == "json":
                 run = store.run(args.run_id)
                 # Match report/server: never print fencing tokens or key hashes,
                 # inspect output is routinely pasted into bug reports.
@@ -342,6 +405,23 @@ def main(argv: list[str] | None = None) -> int:
                         indent=2,
                     )
                 )
+            elif args.command == "graph":
+                from retrace.graph import mermaid
+
+                with store.transaction(immediate=False):
+                    manifest = store.run(args.run)["manifest"]
+                    tasks = store.tasks(args.run)
+                print(mermaid(manifest, {name: task["status"] for name, task in tasks.items()}))
+            elif args.command == "inspect" and args.format == "table":
+                with store.transaction(immediate=False):
+                    print(
+                        _run_table(
+                            store.run(args.run_id),
+                            store.tasks(args.run_id),
+                            store.history(args.run_id),
+                            time.time(),
+                        )
+                    )
             elif args.command == "trace":
                 from retrace.trace import export_trace
 

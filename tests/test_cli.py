@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import io
 import json
@@ -8,8 +9,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from retrace import Store
+from retrace import Engine, RetryPolicy, Store, Task, Workflow
 from retrace.cli import _elapsed, load_workflow, main
+from retrace.graph import mermaid
 
 
 class CLITests(unittest.TestCase):
@@ -157,6 +159,66 @@ class CLITests(unittest.TestCase):
         self.assertIn("pending", next(x for x in lines if x.startswith("plain")))
         empty = self.invoke("runs", "--format", "table", "--status", "failed")[1]
         self.assertEqual(len(empty.splitlines()), 1)
+
+    def test_inspect_table_orders_steps_and_bounds_errors(self):
+        async def boom(ctx):
+            raise RuntimeError("bad\x1b[31m\n" + "x" * 300)
+
+        async def step(ctx):
+            return {"secret": "output"}
+
+        workflow = Workflow(
+            "table",
+            (
+                Task("after", step, needs=("zfirst",)),
+                Task("zfirst", step),
+                Task("broken", boom, needs=("zfirst",), retry=RetryPolicy(1)),
+                Task("gate", step, needs=("zfirst",), wait_for="go"),
+            ),
+        )
+        with Store(self.db) as store:
+            run_id = asyncio.run(Engine(store).run(workflow)).run_id
+        code, out, err = self.invoke("inspect", run_id, "--format", "table")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("secret", out)
+        self.assertNotIn("\x1b", out)
+        steps = out.split("\n\n")[1].splitlines()[1:]
+        self.assertEqual(steps[0].split()[:3], ["zfirst", "succeeded", "1"])
+        broken = next(line for line in steps if line.startswith("broken"))
+        self.assertIn("RuntimeError: bad", broken)
+        self.assertTrue(broken.endswith("..."))
+        self.assertLess(len(broken), 160)
+        gate = next(line for line in steps if line.startswith("gate"))
+        self.assertIn("waiting for signal go", gate)
+        self.assertEqual(self.invoke("inspect", "missing", "--format", "table")[0], 2)
+
+    def test_graph_prints_definitions_and_runs(self):
+        code, out, err = self.invoke("graph", "examples.approval:workflow")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(out.startswith("flowchart LR"))
+        self.assertIn("waits for", out)
+        self.assertNotIn("classDef", out)
+        self.assertFalse(Path(self.db).exists())
+        run_id = json.loads(
+            self.invoke("run", "examples.pipeline:workflow", "--input", '{"values":[2]}')[1]
+        )["run_id"]
+        code, out, err = self.invoke("graph", "--run", run_id)
+        self.assertEqual(code, 0, err)
+        self.assertIn("<br/>succeeded", out)
+        self.assertEqual(out.count("classDef"), 1)
+        self.assertEqual(self.invoke("graph")[0], 2)
+        self.assertEqual(self.invoke("graph", "examples.pipeline:workflow", "--run", run_id)[0], 2)
+        self.assertEqual(self.invoke("graph", "--run", "missing")[0], 2)
+
+    def test_graph_never_uses_task_names_as_mermaid_ids(self):
+        async def step(ctx):
+            return None
+
+        text = mermaid(Workflow("w", (Task("end", step), Task("x", step, ("end",)))).manifest)
+        self.assertEqual(
+            text.splitlines(),
+            ["flowchart LR", '    t0["end"]', '    t1["x"]', "    t0 --> t1"],
+        )
 
     def test_elapsed_time_is_readable_at_every_scale(self):
         for seconds, expected in (

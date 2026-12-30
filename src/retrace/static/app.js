@@ -115,9 +115,17 @@ function renderRuns() {
       ?.focus({ preventScroll: true });
   }
 }
+// Shown inside a 128px node: how long the latest attempt took, then how many.
+const attemptNote = (attempt, count) =>
+  (attempt?.finished_at
+    ? ` · ${duration(attempt.finished_at - attempt.started_at)}`
+    : "") + (count > 1 ? ` · ${count}×` : "");
 function renderGraph(detail) {
   const focusedTask = document.activeElement?.dataset.task;
   const definitions = detail.run.manifest.tasks;
+  const latest = new Map(
+    detail.attempts.map((attempt) => [attempt.task_name, attempt]),
+  );
   const levels = new Map();
   const byName = new Map(definitions.map((t) => [t.name, t]));
   function level(name) {
@@ -179,7 +187,7 @@ function renderGraph(detail) {
                     : s.status === "waiting"
                       ? "◇"
                       : "·";
-          return `<button class="node ${escapeHTML(s.status)} ${t.name === state.task ? "selected" : ""}" data-task="${escapeHTML(t.name)}" aria-label="${escapeHTML(t.name)}: ${escapeHTML(s.status)}" style="left:${p.x}px;top:${p.y}px"><span class="node-name">${escapeHTML(t.name)}<span class="check">${icon}</span></span><span class="node-state">${escapeHTML(s.status)} · ${s.attempts} attempt${s.attempts === 1 ? "" : "s"}</span></button>`;
+          return `<button class="node ${escapeHTML(s.status)} ${t.name === state.task ? "selected" : ""}" data-task="${escapeHTML(t.name)}" aria-label="${escapeHTML(t.name)}: ${escapeHTML(s.status)}, ${s.attempts} attempt${s.attempts === 1 ? "" : "s"}" style="left:${p.x}px;top:${p.y}px"><span class="node-name">${escapeHTML(t.name)}<span class="check">${icon}</span></span><span class="node-state">${escapeHTML(s.status)}${attemptNote(latest.get(t.name), s.attempts)}</span></button>`;
         })
         .join(""),
   );
@@ -457,6 +465,7 @@ function renderDetail() {
     `retrace-${run.id.replace(/[^a-zA-Z0-9_-]/g, "_")}.trace.json`;
   $("run-status").textContent = effective(run);
   $("run-status").className = `badge ${effective(run)}`;
+  document.title = `${effective(run)} · ${run.name} — Retrace`;
   $("run-version").textContent = `Definition v${run.version}`;
   $("run-duration").title = `Created ${fullTime(run.created_at)}`;
   $("run-duration").textContent = duration(

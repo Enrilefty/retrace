@@ -734,3 +734,24 @@ test("keyboard moves between runs without hijacking text fields", async ({
   await page.keyboard.press("Escape");
   await expect(page.locator("#search")).not.toBeFocused();
 });
+
+test("runs come first, nodes show timing, and the tab title follows the run", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await expect(page).toHaveTitle("succeeded · document-indexing — Retrace");
+  await expect(page.locator('[data-task="embed"] .node-state')).toHaveText(
+    /^succeeded · [\d.]+ m?s · 2×$/,
+  );
+  await expect(page.locator('[data-task="embed"]')).toHaveAttribute(
+    "aria-label",
+    "embed: succeeded, 2 attempts",
+  );
+  const top = (selector) =>
+    page.locator(selector).evaluate((el) => el.getBoundingClientRect().top);
+  expect(await top(".execution-layout")).toBeLessThan(
+    await top(".health-panel >> nth=0"),
+  );
+  await page.locator(".run-card").filter({ hasText: "failed-run" }).click();
+  await expect(page).toHaveTitle("failed · failed-run — Retrace");
+});
