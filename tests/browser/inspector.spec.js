@@ -414,6 +414,35 @@ test("expanded history is bounded at one thousand runs", async ({ page }) => {
   );
 });
 
+test("going back during a slow poll keeps the full journal", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await expect(page.locator(".event").first()).toBeVisible();
+  const before = await page.locator(".event").count();
+  await page.getByRole("tab", { name: "Timeline" }).click();
+  let release;
+  const blocked = new Promise((resolve) => (release = resolve));
+  let signal;
+  const polling = new Promise((resolve) => (signal = resolve));
+  let held = false;
+  await page.route("**/events?after=*", async (route) => {
+    const response = await route.fetch();
+    if (!held) {
+      held = true;
+      signal();
+      await blocked;
+    }
+    await route.fulfill({ response });
+  });
+  await polling;
+  await page.goBack();
+  await expect(page).not.toHaveURL(/view=timeline/);
+  release();
+  await expect(page.locator("#graph-view")).toBeVisible();
+  await expect(page.locator(".event")).toHaveCount(before);
+});
+
 test("history changes made during a slow poll are fetched afterward", async ({
   page,
 }) => {

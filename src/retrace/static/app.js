@@ -22,6 +22,8 @@ const state = {
   events: [],
   cursor: 0,
   busy: false,
+  // Advances whenever the journal is reset, so late responses are discarded.
+  generation: 0,
   eventRenderKey: "",
 };
 const badge = (status) =>
@@ -588,13 +590,14 @@ async function refresh() {
     renderRuns();
     if (state.selected) {
       const selected = state.selected;
+      const generation = state.generation;
       const [detail, journal] = await Promise.all([
         api(`/api/runs/${encodeURIComponent(selected)}`),
         api(
           `/api/runs/${encodeURIComponent(selected)}/events?after=${state.cursor}`,
         ),
       ]);
-      if (selected !== state.selected) return;
+      if (generation !== state.generation) return;
       state.detail = detail;
       state.cursor = journal.cursor;
       state.events = [...state.events, ...journal.events].slice(-1000);
@@ -656,6 +659,7 @@ function selectRun(id) {
   state.selected = id;
   state.task = null;
   writeLocation();
+  state.generation++;
   state.events = [];
   state.cursor = 0;
   state.detail = null;
@@ -820,6 +824,7 @@ function readLocation() {
   state.selected = params.get("run");
   state.task = params.get("task");
   state.detail = null;
+  state.generation++;
   state.events = [];
   state.cursor = 0;
   clearEventFilters();
