@@ -10,6 +10,11 @@
 - Add a dark inspector theme that follows the system setting, and `/`, `j`, `k` shortcuts.
 - Keep text selections in the inspector while it polls, and show long durations and older dates
   in readable form.
+- Show runs above the health and queue panels in the inspector, with step durations in the graph
+  and the run status in the tab title.
+- Add `graph` to print workflows and recorded runs as Mermaid flowcharts.
+- Add `inspect --format table` for a readable step summary without inputs or outputs.
+- Tour the real inspector on the website, and capture its images from reproducible engine runs.
 - Add `events --follow` to stream a run's journal, and `runs --format table` for terminals.
 
 - Add dependency-free Prometheus queue gauges through `/metrics`, the CLI, and Python.
