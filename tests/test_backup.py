@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import sqlite3
 import tempfile
@@ -126,6 +127,32 @@ class BackupTests(unittest.IsolatedAsyncioTestCase):
         with Store(self.destination, readonly=True) as restored:
             self.assertEqual(restored.run(run_id)["input"], 42)
             self.assertEqual(len(restored.tasks(run_id)), 2)
+
+    def test_unsupported_hard_links_explain_how_to_publish_safely(self):
+        invalid_function = OSError(errno.EINVAL, "Incorrect function")
+        invalid_function.winerror = 1  # Windows ERROR_INVALID_FUNCTION
+        for error in (OSError(errno.ENOTSUP, "Operation not supported"), invalid_function):
+            with (
+                self.subTest(error=error),
+                patch("retrace.store.os.link", side_effect=error),
+                self.assertRaisesRegex(OSError, "hard links") as caught,
+            ):
+                self.store.backup(self.destination)
+            self.assertIn(str(self.destination), str(caught.exception))
+            self.assertEqual(caught.exception.errno, error.errno)
+            self.assertFalse(self.destination.exists())
+            self.assert_no_temporary_files()
+
+    def test_unrelated_publication_error_is_preserved(self):
+        error = OSError(errno.ENOSPC, "No space left on device")
+        with (
+            patch("retrace.store.os.link", side_effect=error),
+            self.assertRaises(OSError) as caught,
+        ):
+            self.store.backup(self.destination)
+        self.assertIs(caught.exception, error)
+        self.assertFalse(self.destination.exists())
+        self.assert_no_temporary_files()
 
     def test_publication_race_preserves_the_other_process_file(self):
         def competing_publish(_source, destination):

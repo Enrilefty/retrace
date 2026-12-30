@@ -6,6 +6,7 @@ ownership changes across processes; an epoch fences a previous owner out.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import math
@@ -282,7 +283,18 @@ class Store:
             result = BackupResult(str(destination), temporary.stat().st_size, version, runs)
             # A hard link publishes only a complete file and fails if another
             # process created the destination since our initial existence check.
-            os.link(temporary, destination)
+            try:
+                os.link(temporary, destination)
+            except OSError as exc:
+                # Windows may report ERROR_INVALID_FUNCTION or ERROR_NOT_SUPPORTED.
+                unsupported = (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM)
+                if exc.errno not in unsupported and getattr(exc, "winerror", None) not in (1, 50):
+                    raise
+                raise OSError(
+                    exc.errno,
+                    f"Cannot publish backup at {destination}. "
+                    "Choose a writable directory on a filesystem that permits hard links.",
+                ) from exc
             return result
         finally:
             for suffix in ("", "-wal", "-shm", "-journal"):
