@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import io
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,6 +28,32 @@ class CLITests(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = main(["--db", self.db, *args])
         return code, out.getvalue(), err.getvalue()
+
+    def test_readonly_commands_reject_non_retrace_files_without_changing_them(self):
+        path = Path(self.db)
+        for kind in ("empty", "unrelated", "text"):
+            path.write_bytes(b"plain text" if kind == "text" else b"")
+            if kind == "unrelated":
+                with contextlib.closing(sqlite3.connect(path)) as db:
+                    db.executescript("CREATE TABLE runs (id INTEGER); PRAGMA user_version=42;")
+            before = path.read_bytes()
+            for args in (("runs",), ("inspect", "demo")):
+                with self.subTest(kind=kind, args=args):
+                    self.assertEqual(
+                        self.invoke(*args),
+                        (2, "", f"retrace: not a Retrace database: {path}\n"),
+                    )
+                    self.assertEqual(path.read_bytes(), before)
+
+    def test_readonly_runs_accepts_legacy_database_without_migrating_it(self):
+        from retrace.store import _SCHEMA
+
+        with contextlib.closing(sqlite3.connect(self.db)) as db:
+            db.executescript(_SCHEMA)
+            db.execute("PRAGMA user_version=1")
+        before = Path(self.db).read_bytes()
+        self.assertEqual(self.invoke("runs"), (0, "[]\n", ""))
+        self.assertEqual(Path(self.db).read_bytes(), before)
 
     def test_backup_uses_readonly_source_and_refuses_to_overwrite(self):
         destination = str(Path(self.directory.name, "backup.db"))
