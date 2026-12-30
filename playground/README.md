@@ -41,6 +41,8 @@ Open `http://127.0.0.1:4173/retrace/`.
 - Preview, copy, or download a synthetic JSON snapshot. Uncommitted outputs are null.
 - Follow a worker handoff diagram and try the durable-signals lab: start a run, deliver an
   approval before or after it waits, then resume a worker. The browser does not enqueue runs.
+- Tour the real local inspector with screenshots of engine runs. Refresh them with
+  `scripts/capture_readme_screenshots.mjs` when the inspector changes.
 - Optional WebMCP control uses the same validated model. Visible controls work
   without that API.
 
