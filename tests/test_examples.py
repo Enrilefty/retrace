@@ -36,6 +36,7 @@ class ExampleTests(unittest.TestCase):
             self.assertEqual(result.status, "failed")
             tasks = store.tasks(result.run_id)
             self.assertEqual(tasks["extract"]["status"], "failed")
+            self.assertIn("expected order_id,amount_cents columns", tasks["extract"]["error"])
             self.assertEqual(tasks["validate"]["status"], "blocked")
             self.assertEqual(tasks["summarize"]["status"], "blocked")
 

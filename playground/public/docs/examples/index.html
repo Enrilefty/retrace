@@ -59,6 +59,10 @@ modules are available. Run the following commands from the repository root.</p>
 quoting differences. Expected summary: 3 orders, 5000 cents. Amounts use integers,
 not floating point. Duplicate IDs and negative amounts fail validation. File I/O runs
 in a thread so it does not block the scheduler's heartbeat.</p>
+<p>A file containing only the header <code>order_id,amount_cents</code> is valid. It produces
+<code>{"orders": 0, "total_cents": 0}</code>. A zero-byte file has no header, so extraction
+fails with <code>expected order_id,amount_cents columns</code>. Validation and summarization
+are blocked. This distinguishes an empty batch from a missing schema.</p>
 <p>The extraction checkpoint stores the rows, so recovery uses the original snapshot even
 if the source file changes. This small example caps inputs at 1000 rows and the engine
 also enforces its 1 MiB JSON limit. For large data, checkpoint immutable artifact paths
