@@ -115,6 +115,36 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(states["c"]["status"], "blocked")
         self.assertEqual(states["b"]["attempts"], 0)
 
+    async def test_scheduler_sleeps_until_retry_deadline_and_isolates_context(self):
+        calls = 0
+        seen = []
+
+        async def flaky(ctx):
+            nonlocal calls
+            calls += 1
+            seen.append(ctx.input["n"])
+            ctx.input["n"] = 99
+            if calls == 1:
+                raise ConnectionError("try again")
+            return ctx.input["n"]
+
+        queries = 0
+        original = self.store.tasks
+
+        def counting(run_id):
+            nonlocal queries
+            queries += 1
+            return original(run_id)
+
+        self.store.tasks = counting
+        workflow = Workflow("backoff", (Task("flaky", flaky, retry=RetryPolicy(3, 0.8, 0.8)),))
+        result = await self.engine.run(workflow, {"n": 1})
+        self.assertEqual(result.status, "succeeded")
+        # Each attempt sees a fresh copy of the input, not the mutation.
+        self.assertEqual(seen, [1, 1])
+        # Polling every 50ms through the backoff would need dozens of queries.
+        self.assertLess(queries, 20)
+
     async def test_timeout_is_recorded(self):
         async def slow(ctx):
             await asyncio.sleep(10)
@@ -209,9 +239,11 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         for concurrency in (0, -1, True, 1.5):
             with self.assertRaises(ValueError):
                 Engine(self.store, concurrency=concurrency)
-        for ttl in (0, float("nan"), float("inf")):
+        for ttl in (0, True, "15", float("nan"), float("inf")):
             with self.assertRaises(ValueError):
                 Engine(self.store, lease_ttl=ttl)
+        with self.assertRaises(TypeError):
+            Engine("not-a-store")
 
 
 class StoreTests(unittest.TestCase):
@@ -275,11 +307,28 @@ class StoreTests(unittest.TestCase):
             with self.assertRaises(sqlite3.OperationalError):
                 readonly.create(self.workflow)
 
+    def test_store_path_validation(self):
+        for path in ("", b"runs.db", 42, None):
+            with self.assertRaises(ValueError):
+                Store(path)
+        with self.assertRaises(ValueError):
+            Store(":memory:", readonly=True)
+        with self.assertRaises(ValueError):
+            Store(self.directory.name)
+        with self.assertRaises(FileNotFoundError):
+            Store(Path(self.directory.name, "missing.db"), readonly=True)
+
     def test_unknown_run_duplicate_id_and_future_schema(self):
         with self.assertRaises(KeyError):
             self.store.run("missing")
-        with self.assertRaises(sqlite3.IntegrityError):
+        with self.assertRaisesRegex(ValueError, "run_id already exists"):
             self.store.create(self.workflow, run_id=self.run_id)
+        with self.assertRaises(ValueError):
+            self.store.create(self.workflow, run_id=123)
+        with self.assertRaises(ValueError):
+            self.store.create(self.workflow, key="\ud800")
+        with self.assertRaises(TypeError):
+            self.store.create("not-a-workflow")
         self.assertEqual(len(self.store.runs()), 1)
         self.store.db.execute("PRAGMA user_version=99")
         with self.assertRaises(ValueError):
@@ -315,9 +364,29 @@ class WorkflowTests(unittest.TestCase):
             {"initial_delay": -1},
             {"max_delay": float("inf")},
             {"initial_delay": 10, "max_delay": 1},
+            {"initial_delay": True},
+            {"initial_delay": "1"},
+            {"non_retryable": ValueError},
         ):
             with self.assertRaises(ValueError):
                 RetryPolicy(**kwargs)
+        # Wrong types fail at definition time, not deep inside a run.
+        for build in (
+            lambda: Task(1, value),
+            lambda: Task("x", value, needs="a"),
+            lambda: Task("x", value, needs=(1,)),
+            lambda: Task("x", value, timeout=True),
+            lambda: Task("x", value, timeout="5"),
+            lambda: Task("x", value, wait_for=1),
+            lambda: Workflow("w", (Task("a", value),), version=1),
+            lambda: Workflow("w", Task("a", value)),
+        ):
+            with self.assertRaises(ValueError):
+                build()
+        with self.assertRaises(TypeError):
+            Task("x", value, retry={})
+        with self.assertRaises(TypeError):
+            Workflow("w", ("a",))
 
     def test_fingerprint_order_and_version(self):
         tasks = (Task("a", value), Task("b", value, needs=("a",)))
@@ -337,6 +406,37 @@ class WorkflowTests(unittest.TestCase):
         for data in (float("nan"), float("inf"), "x" * 1_048_576):
             with self.assertRaises(ValueError):
                 encode(data)
+
+    def test_json_rejects_coerced_keys_and_surrogates(self):
+        # json.dumps would turn {1: "a"} into {"1": "a"} and crash sorting
+        # mixed keys; checkpoints must round-trip exactly instead.
+        for data in ({1: "a"}, {1: "a", "1": "b"}, {"nested": {2: "x"}}, {(1, 2): "x"}):
+            with self.assertRaises(TypeError):
+                encode(data)
+        with self.assertRaises(ValueError):
+            encode({"bad": "\ud800"})
+        circular = []
+        circular.append(circular)
+        with self.assertRaises(ValueError):
+            encode(circular)
+        shared = {"n": 1}
+        self.assertEqual(encode({"a": shared, "b": shared}), '{"a":{"n":1},"b":{"n":1}}')
+
+    def test_nested_transactions_use_savepoints(self):
+        workflow = Workflow("nested", (Task("a", value),))
+        store = Store(":memory:")
+        self.addCleanup(store.close)
+        with store.transaction():
+            kept = store.create(workflow)
+            with self.assertRaises(RuntimeError), store.transaction():
+                store.create(workflow, run_id="inner-rolled-back")
+                raise RuntimeError("boom")
+        self.assertEqual([run["id"] for run in store.runs()], [kept])
+        with self.assertRaises(RuntimeError), store.transaction():
+            store.create(workflow, run_id="outer-rolled-back")
+            raise RuntimeError("boom")
+        self.assertEqual([run["id"] for run in store.runs()], [kept])
+        self.assertFalse(store.db.in_transaction)
 
     def test_idempotency_scope(self):
         key = Context("run", "task", 1, None, {}).idempotency_key

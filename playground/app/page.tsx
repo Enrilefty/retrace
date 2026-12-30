@@ -29,6 +29,7 @@ import {
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { snapshot, nextPhase, filterJournal } from "@/lib/recovery";
 import { SignalLab } from "@/app/signal-lab";
+import { InspectorTour } from "@/app/inspector-tour";
 const repo = "https://github.com/Sanjays2402/retrace";
 const siteBase = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
 const docsBase = `${siteBase}/docs`;
@@ -238,6 +239,9 @@ export default function Home() {
         </div>
         <a className="nav-item" href="#signals">
           <Clock3 size={17} /> Signals lab <ArrowRight size={14} />
+        </a>
+        <a className="nav-item" href="#inspector">
+          <Search size={17} /> Inspector <ArrowRight size={14} />
         </a>
         <a className="nav-item" href={`${docsBase}/`}>
           <BookOpen size={17} /> Documentation <ArrowRight size={14} />
@@ -672,6 +676,7 @@ export default function Home() {
           pauses at the crash so you can inspect the checkpoints.
         </p>
         <SignalLab />
+        <InspectorTour theme={theme} />
         <section className="ownership" aria-label="Worker ownership model">
           <div className="ownership-head">
             <div>
@@ -733,6 +738,14 @@ export default function Home() {
             <div>
               <FileText size={18} />
               <span><strong>Diagnostic reports</strong><small>Download a coherent checkpoint and retry history for an investigation, with application payloads omitted by default.</small></span>
+            </div>
+            <div>
+              <Terminal size={18} />
+              <span><strong>Live event stream</strong><small>Follow one run from the terminal through retries, pauses, and signal waits until it finishes.</small></span>
+            </div>
+            <div>
+              <GitBranch size={18} />
+              <span><strong>Mermaid diagrams</strong><small>Print any workflow or recorded run as a flowchart that renders in GitHub issues and pull requests.</small></span>
             </div>
           </div>
           <div className="ownership-foot">

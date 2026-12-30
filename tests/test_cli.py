@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import io
 import json
@@ -8,8 +9,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from retrace import Store
-from retrace.cli import load_workflow, main
+from retrace import Engine, RetryPolicy, Store, Task, Workflow
+from retrace.cli import _elapsed, load_workflow, main
+from retrace.graph import mermaid
 
 
 class CLITests(unittest.TestCase):
@@ -126,15 +128,186 @@ class CLITests(unittest.TestCase):
         self.assertEqual(result["outputs"]["summarize"]["mean"], 3)
         run_id = result["run_id"]
         self.assertEqual(json.loads(self.invoke("runs")[1])[0]["id"], run_id)
-        self.assertEqual(
-            json.loads(self.invoke("inspect", run_id)[1])["tasks"]["total"]["output"], 6
-        )
+        inspected = json.loads(self.invoke("inspect", run_id)[1])
+        self.assertEqual(inspected["tasks"]["total"]["output"], 6)
+        self.assertNotIn("owner", inspected["run"])
+        self.assertNotIn("submission_key_hash", inspected["run"])
         self.assertEqual(self.invoke("resume", "examples.pipeline:workflow", run_id)[0], 0)
         trace = json.loads(self.invoke("trace", run_id)[1])
         self.assertEqual(len([e for e in trace["traceEvents"] if e["ph"] == "X"]), 4)
         events = [json.loads(line) for line in self.invoke("events", run_id)[1].splitlines()]
         self.assertEqual(events[-1]["kind"], "run.succeeded")
         self.assertEqual(self.invoke("events", run_id, "--after", str(events[-1]["id"]))[1], "")
+
+    def test_runs_table_is_aligned_and_safe_for_terminals(self):
+        workflow = load_workflow("examples.pipeline:workflow")
+        with Store(self.db) as store:
+            store.create(workflow, run_id="plain")
+            store.create(workflow, run_id="esc\x1b[31m\nré")
+            store.create(workflow, run_id="stale")
+            store.claim("stale", workflow, 15)
+            store.db.execute("UPDATE runs SET lease_until=1 WHERE id='stale'")
+        code, out, err = self.invoke("runs", "--format", "table")
+        self.assertEqual(code, 0, err)
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertTrue(out.isascii())
+        self.assertNotIn("\x1b", out)
+        column = lines[0].index("WORKFLOW")
+        self.assertTrue(all(line[column:].startswith(workflow.name) for line in lines[1:]))
+        self.assertIn("running (lease expired)", next(x for x in lines if x.startswith("stale")))
+        self.assertIn("pending", next(x for x in lines if x.startswith("plain")))
+        empty = self.invoke("runs", "--format", "table", "--status", "failed")[1]
+        self.assertEqual(len(empty.splitlines()), 1)
+
+    def test_inspect_table_orders_steps_and_bounds_errors(self):
+        async def boom(ctx):
+            raise RuntimeError("bad\x1b[31m\n" + "x" * 300)
+
+        async def step(ctx):
+            return {"secret": "output"}
+
+        workflow = Workflow(
+            "table",
+            (
+                Task("after", step, needs=("zfirst",)),
+                Task("zfirst", step),
+                Task("broken", boom, needs=("zfirst",), retry=RetryPolicy(1)),
+                Task("gate", step, needs=("zfirst",), wait_for="go"),
+            ),
+        )
+        with Store(self.db) as store:
+            run_id = asyncio.run(Engine(store).run(workflow)).run_id
+        code, out, err = self.invoke("inspect", run_id, "--format", "table")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("secret", out)
+        self.assertNotIn("\x1b", out)
+        steps = out.split("\n\n")[1].splitlines()[1:]
+        self.assertEqual(steps[0].split()[:3], ["zfirst", "succeeded", "1"])
+        broken = next(line for line in steps if line.startswith("broken"))
+        self.assertIn("RuntimeError: bad", broken)
+        self.assertTrue(broken.endswith("..."))
+        self.assertLess(len(broken), 160)
+        gate = next(line for line in steps if line.startswith("gate"))
+        self.assertIn("waiting for signal go", gate)
+        self.assertEqual(self.invoke("inspect", "missing", "--format", "table")[0], 2)
+
+    def test_graph_prints_definitions_and_runs(self):
+        code, out, err = self.invoke("graph", "examples.approval:workflow")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(out.startswith("flowchart LR"))
+        self.assertIn("waits for", out)
+        self.assertNotIn("classDef", out)
+        self.assertFalse(Path(self.db).exists())
+        run_id = json.loads(
+            self.invoke("run", "examples.pipeline:workflow", "--input", '{"values":[2]}')[1]
+        )["run_id"]
+        code, out, err = self.invoke("graph", "--run", run_id)
+        self.assertEqual(code, 0, err)
+        self.assertIn("<br/>succeeded", out)
+        self.assertEqual(out.count("classDef"), 1)
+        self.assertEqual(self.invoke("graph")[0], 2)
+        self.assertEqual(self.invoke("graph", "examples.pipeline:workflow", "--run", run_id)[0], 2)
+        self.assertEqual(self.invoke("graph", "--run", "missing")[0], 2)
+
+    def test_graph_never_uses_task_names_as_mermaid_ids(self):
+        async def step(ctx):
+            return None
+
+        text = mermaid(Workflow("w", (Task("end", step), Task("x", step, ("end",)))).manifest)
+        self.assertEqual(
+            text.splitlines(),
+            ["flowchart LR", '    t0["end"]', '    t1["x"]', "    t0 --> t1"],
+        )
+
+    def test_elapsed_time_is_readable_at_every_scale(self):
+        for seconds, expected in (
+            (-1, "0.0s"),
+            (1.25, "1.2s"),
+            (75, "1m 15s"),
+            (7260, "2h 1m"),
+            (180000, "2d 2h"),
+        ):
+            self.assertEqual(_elapsed(seconds), expected)
+
+    def test_events_follow_streams_until_the_run_is_final(self):
+        workflow = load_workflow("examples.pipeline:workflow")
+        with Store(self.db) as store:
+            run_id = store.create(workflow, {"values": [2, 4]})
+        naps = []
+
+        def finish_on_second_poll(seconds):
+            naps.append(seconds)
+            if len(naps) == 2:
+                with Store(self.db) as store:
+                    store.cancel(run_id)
+
+        with patch("retrace.cli.time.sleep", finish_on_second_poll):
+            code, out, err = self.invoke("events", run_id, "--follow", "--poll-interval", "0.01")
+        self.assertEqual(code, 0, err)
+        events = [json.loads(line) for line in out.splitlines()]
+        self.assertEqual(naps, [0.01, 0.01])
+        self.assertEqual(events[0]["kind"], "run.created")
+        self.assertEqual(events[-1]["kind"], "run.cancelled")
+        ids = [event["id"] for event in events]
+        self.assertEqual(ids, sorted(set(ids)))
+        # A finished run returns immediately, and a bad interval fails up front.
+        with patch("retrace.cli.time.sleep", side_effect=AssertionError("must not wait")):
+            self.assertEqual(self.invoke("events", run_id, "--follow")[1], out)
+        for interval in ("0", "-1", "nan"):
+            self.assertEqual(self.invoke("events", run_id, "--poll-interval", interval)[0], 2)
+
+    def test_serve_rejects_invalid_port_without_traceback(self):
+        self.assertEqual(self.invoke("serve", "--port", "99999")[0], 2)
+        self.assertEqual(self.invoke("serve", "--port", "-1")[0], 2)
+
+    def test_input_and_payload_files(self):
+        input_path = Path(self.directory.name, "input.json")
+        input_path.write_text('{"values": [3, 4]}', encoding="utf-8")
+        code, out, err = self.invoke(
+            "run", "examples.pipeline:workflow", "--input-file", str(input_path)
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["outputs"]["total"], 7)
+        # Inline and file forms are mutually exclusive, missing files fail cleanly.
+        self.assertEqual(
+            self.invoke(
+                "run",
+                "examples.pipeline:workflow",
+                "--input",
+                "{}",
+                "--input-file",
+                str(input_path),
+            )[0],
+            2,
+        )
+        self.assertEqual(
+            self.invoke(
+                "run", "examples.pipeline:workflow", "--input-file", str(input_path) + ".nope"
+            )[0],
+            2,
+        )
+        input_path.write_text("not json", encoding="utf-8")
+        code, _, err = self.invoke(
+            "submit", "examples.pipeline:workflow", "--input-file", str(input_path)
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("invalid JSON", err)
+        with patch("sys.stdin", io.StringIO('{"values": [10]}')):
+            code, out, err = self.invoke("run", "examples.pipeline:workflow", "--input-file", "-")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["outputs"]["total"], 10)
+
+    def test_broken_pipe_exits_quietly(self):
+        self.assertEqual(self.invoke("submit", "examples.pipeline:workflow")[0], 0)
+
+        class BrokenPipe(io.TextIOBase):
+            def write(self, _text):
+                raise BrokenPipeError(32, "Broken pipe")
+
+        with contextlib.redirect_stdout(BrokenPipe()):
+            code = main(["--db", self.db, "runs"])
+        self.assertEqual(code, 141)
 
     def test_runs_limit(self):
         for values in ([1], [2], [3]):
@@ -197,6 +370,11 @@ class CLITests(unittest.TestCase):
         self.assertEqual(
             self.invoke("worker", "examples.pipeline:workflow", "--max-runs", "0")[0], 2
         )
+        # A drained failure makes the command fail, like run/resume.
+        self.assertEqual(self.invoke("submit", "examples.pipeline:workflow", "--input", "{}")[0], 0)
+        code, out, _ = self.invoke("worker", "examples.pipeline:workflow", "--once")
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)[0]["status"], "failed")
 
     def test_idempotent_delayed_submit(self):
         args = (
@@ -260,6 +438,25 @@ class CLITests(unittest.TestCase):
             self.assertIn("retrace:", err)
         with self.assertRaises(TypeError):
             load_workflow("retrace:Engine")
+
+    def test_load_workflow_dotted_attribute(self):
+        import sys
+        import types
+
+        from retrace import Task, Workflow
+
+        async def step(ctx):
+            return 1
+
+        module = types.ModuleType("fake_jobs")
+        module.holder = types.SimpleNamespace(nightly=Workflow("nightly", (Task("step", step),)))
+        with patch.dict(sys.modules, {"fake_jobs": module}):
+            self.assertEqual(load_workflow("fake_jobs:holder.nightly").name, "nightly")
+            with self.assertRaises(AttributeError):
+                load_workflow("fake_jobs:holder.missing")
+        for spec in ("fake_jobs:", "fake_jobs:a:b", "fake_jobs:.a", ":workflow", 42):
+            with self.assertRaises(ValueError):
+                load_workflow(spec)
 
     def test_task_failure_sets_exit_code(self):
         code, out, _ = self.invoke("run", "examples.pipeline:workflow", "--input", "{}")
